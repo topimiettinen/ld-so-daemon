@@ -50,3 +50,45 @@ jobs:
         run: meson compile -C builddir/ -v
       - name: Test
         run: meson test -C builddir/ -v
+
+  # Detect undefined behavior: the freestanding nostdlib client and
+  # test targets can't link sanitizer runtimes and are excluded from
+  # sanitizer builds in meson.build, so this job checks the servers,
+  # which parse ELF files
+  ubsan:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        env:
+          - { CC: "gcc", MESON_LUNDEF: "true" }
+          # Clang only links the sanitizer runtime into executables,
+          # not shared libraries: allow undefined symbols
+          - { CC: "clang", MESON_LUNDEF: "false" }
+    env: ${{ matrix.env }}
+    steps:
+      - name: Harden Runner
+        uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
+        with:
+          egress-policy: block
+          allowed-endpoints: >
+            archive.ubuntu.com:80
+            azure.archive.ubuntu.com:80
+            github.com:443
+            security.ubuntu.com:443
+            us-east-1.ec2.archive.ubuntu.com:80
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install packages
+        run: sudo apt-get install build-essential gcc clang meson libsystemd-dev libselinux1-dev libubsan1
+      - name: Setup
+        run: meson setup builddir/ -Db_sanitize=undefined "-Db_lundef=${MESON_LUNDEF}"
+      - name: Compile with (${{ env.CC }})
+        run: meson compile -C builddir/ -v
+      - name: Test
+        run: meson test -C builddir/ -v
+        env:
+          # Fail the tests on the first report instead of only logging it
+          UBSAN_OPTIONS: 'halt_on_error=1:print_stacktrace=1'

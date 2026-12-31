@@ -28,7 +28,7 @@ server = executable('ld-so-server',
   install: true,
 )
 
-if get_option('b_coverage') != true
+if get_option('b_coverage') != true and get_option('b_sanitize') == 'none'
   client = executable(client_exe,
     'ld-so-client.c',
     c_args: ['-nostdlib', '-nostartfiles', '-shared'],
