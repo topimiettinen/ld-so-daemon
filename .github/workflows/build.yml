@@ -29,16 +29,19 @@ jobs:
     env: ${{ matrix.env }}
     steps:
       - name: Harden Runner
-        uses: step-security/harden-runner@17d0e2bd7d51742c71671bd19fa12bdc9d40a3d6 # v2.8.1
+        uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
         with:
           egress-policy: block
           allowed-endpoints: >
-            archive.ubuntu.com:80
+            archive.ubuntu.com:443
             azure.archive.ubuntu.com:80
             github.com:443
-            security.ubuntu.com:80
+            security.ubuntu.com:443
+            us-east-1.ec2.archive.ubuntu.com:443
       - name: Checkout
-        uses: actions/checkout@692973e3d937129bcbf40652eb9f2f61becf3332 # v4.1.7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Install packages
         run: sudo apt-get install build-essential gcc clang meson libsystemd-dev libselinux1-dev
       - name: Setup
