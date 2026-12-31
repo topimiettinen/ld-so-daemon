@@ -130,15 +130,55 @@ static ssize_t sys_write(int fd, const void *buf, size_t count) {
 }
 
 /*
-  Local library function implementations
+  Local library function implementations. The compiler may also
+  generate calls to these even in a freestanding environment (see
+  GCC manual), so they must be provided with -nostdlib.
 */
 
-// void memcpy(void *dest, const void *src, size_t n)
-static void xmemcpy(void *dst, const void *src, size_t count) {
+// void *memcpy(void *dest, const void *src, size_t n)
+void *memcpy(void *dst, const void *src, size_t count) {
 	char *d = dst;
 	const char *s = src;
 	while (count-- > 0)
 		*d++ = *s++;
+	return dst;
+}
+
+// void *memmove(void *dest, const void *src, size_t n)
+void *memmove(void *dst, const void *src, size_t count) {
+	char *d = dst;
+	const char *s = src;
+	if (d < s) {
+		while (count-- > 0)
+			*d++ = *s++;
+	} else if (d > s) {
+		d += count;
+		s += count;
+		while (count-- > 0)
+			*--d = *--s;
+	}
+	return dst;
+}
+
+// void *memset(void *s, int c, size_t n)
+void *memset(void *dst, int c, size_t count) {
+	char *d = dst;
+	while (count-- > 0)
+		*d++ = c;
+	return dst;
+}
+
+// int memcmp(const void *s1, const void *s2, size_t n)
+int memcmp(const void *a, const void *b, size_t count) {
+	const unsigned char *x = a;
+	const unsigned char *y = b;
+	while (count-- > 0) {
+		if (*x != *y)
+			return *x - *y;
+		x++;
+		y++;
+	}
+	return 0;
 }
 
 // For some reason, macro CMSG_NXTHDR() doesn't get inlined, so we provide it here
@@ -218,7 +258,7 @@ void _start(void) {
 			     cmsg != NULL; cmsg = xCMSG_NXTHDR(&msg, cmsg)) {
 				if (cmsg->cmsg_level == SOL_SOCKET &&
 				    cmsg->cmsg_type == SCM_RIGHTS) {
-					xmemcpy(&fds, &CMSG_DATA(cmsg),
+					memcpy(&fds, &CMSG_DATA(cmsg),
 						cmsg->cmsg_len);
 					break;
 				}
@@ -244,7 +284,7 @@ void _start(void) {
 			break;
 		case 'S': // Switch stack
 			// TBD the switch may make the pointers stale
-			xmemcpy(p.stack.dst, p.stack.src, p.stack.length);
+			memcpy(p.stack.dst, p.stack.src, p.stack.length);
 			asm volatile(
 				"subq %%rsp, %%rbp\n"
 				"subq %0, %%rsp\n"
