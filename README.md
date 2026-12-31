@@ -3,6 +3,7 @@
 [![CodeFactor](https://www.codefactor.io/repository/github/topimiettinen/ld-so-daemon/badge)](https://www.codefactor.io/repository/github/topimiettinen/ld-so-daemon)
 [![CodeQL](https://github.com/topimiettinen/ld-so-daemon/actions/workflows/codeql.yml/badge.svg)](https://github.com/topimiettinen/ld-so-daemon/actions?query=workflow%3ACodeQL)
 [![Quality Gate Status](https://sonarcloud.io/api/project_badges/measure?project=topimiettinen_ld-so-daemon&metric=alert_status)](https://sonarcloud.io/summary/new_code?id=topimiettinen_ld-so-daemon)
+[![OpenSSF Best Practices](https://www.bestpractices.dev/projects/19122/badge)](https://www.bestpractices.dev/projects/19122)
 [![OpenSSF Scorecard](https://api.securityscorecards.dev/projects/github.com/topimiettinen/ld-so-daemon/badge)](https://securityscorecards.dev/viewer/?platform=github.com&org=topimiettinen&repo=ld-so-daemon)
 
 `ld-so-daemon` replaces dynamic loader `ld.so` with a very simple client and more complex server.
