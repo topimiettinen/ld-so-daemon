@@ -89,6 +89,12 @@ b26bc02f000-b26bc030000 ---p 00000000 00:00 0
 7ffff7ffd000-7ffff7ffe000 r--p 00002000 fe:03 5901909                    /home/topi/ld-so-daemon.git/builddir/ld-so-client
 7ffff7ffe000-7ffff7fff000 rw-p 00002000 fe:03 5901909                    /home/topi/ld-so-daemon.git/builddir/ld-so-client
 ```
+[![SPDX-License-Identifier: LGPL-2.1-or-later](https://img.shields.io/static/v1?label=SPDX-License-Identifier&message=LGPL-2.1-or-later&color=blue&logo=open-source-initiative&logoColor=white&logoWidth=10&style=flat-square)](LICENSES/LGPL-2.1-or-later.txt)
+[![SPDX-License-Identifier: BSD-3-Clause](https://img.shields.io/static/v1?label=SPDX-License-Identifier&message=BSD-3-Clause&color=blue&logo=open-source-initiative&logoColor=white&logoWidth=10&style=flat-square)](LICENSES/BSD-3-Clause.txt)
+
+`ld-so-daemon` is licensed with either [LGPL 2.1 (or later)](LICENSES/LGPL-2.1-or-later.txt) or [BSD 3-clause](LICENSES/BSD-3-Clause.txt) licenses.
+Directory LICENCES contains the license texts.
+SPDX License Identifiers can be found in source files.
 
 # Previous implementations
 
