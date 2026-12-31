@@ -44,6 +44,10 @@ for example, only allow certain system calls from a single library or don't allo
   socket for each client with random names, assuming that they can't
   enumerate them)
 - batch requests
+- server side parsing and planning in a memory safe language, such as
+  Rust: the server processes untrusted input and is the security
+  critical part, while the client is expected to remain minimal
+  freestanding C
 
 The current proof of concept can execute a dynamically linked, hand
 crafted 'Hello world' binary with ELF relocations resolved between
