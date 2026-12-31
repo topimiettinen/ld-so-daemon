@@ -97,6 +97,18 @@ b26bc02f000-b26bc030000 ---p 00000000 00:00 0
 Directory LICENCES contains the license texts.
 SPDX License Identifiers can be found in source files.
 
+# Documentation
+
+- [Wire protocol](docs/protocol.md)
+- [Server profiles](docs/profiles.md)
+
+# Contributing and security
+
+Contributions are welcome: see [CONTRIBUTING.md](CONTRIBUTING.md).
+Security vulnerabilities must be reported privately: see
+[SECURITY.md](SECURITY.md). Release notes are in
+[NEWS.md](NEWS.md).
+
 # Previous implementations
 
 - [Glibc](https://sourceware.org/git/?p=glibc.git;a=tree;f=elf;hb=HEAD)
