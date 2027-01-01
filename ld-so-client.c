@@ -1,8 +1,11 @@
 // SPDX-License-Identifier: LGPL-2.1-or-later OR BSD-3-Clause
+// Co-Developed: Vibe + GLM (Mistral AI)
 
 #include "ld-so-protocol.h"
 
+#include <asm/prctl.h>
 #include <asm/unistd.h>
+#include <errno.h>
 #include <linux/filter.h>
 #include <linux/prctl.h>
 #include <linux/seccomp.h>
@@ -44,10 +47,10 @@ static void sys_exit(int status) {
 		     : "rcx", "r11", "memory");
 }
 
-// void *sys_mmap(void *addr, size_t length, int prot, int flags, int fd, off_t offset)
-static void *sys_mmap(void *addr, size_t length, int prot, int flags, int fd,
-		      off_t offset) {
-	void *r;
+// long mmap(void *addr, size_t length, int prot, int flags, int fd, off_t offset)
+static long sys_mmap(void *addr, size_t length, int prot, int flags, int fd,
+		     off_t offset) {
+	long r;
 	register void *_addr asm("rdi") = addr;
 	register size_t _length asm("rsi") = length;
 	register int _prot asm("rdx") = prot;
@@ -72,6 +75,25 @@ static int sys_munmap(void *addr, size_t length) {
 	return r;
 }
 
+// int mprotect(void *addr, size_t length, int prot)
+static int sys_mprotect(void *addr, size_t length, int prot) {
+	int r;
+	asm volatile("syscall"
+		     : "=a"(r)
+		     : "0"(__NR_mprotect), "D"(addr), "S"(length), "d"(prot)
+		     : "rcx", "r11", "memory");
+	return r;
+}
+
+// int arch_prctl(int code, unsigned long addr)
+static int sys_arch_prctl(int code, unsigned long addr) {
+	int r;
+	asm volatile("syscall"
+		     : "=a"(r)
+		     : "0"(__NR_arch_prctl), "D"(code), "S"(addr)
+		     : "rcx", "r11", "memory");
+	return r;
+}
 
 // int prctl(int option, unsigned long arg2)
 static int sys_prctl(int option, unsigned long arg2) {
@@ -105,6 +127,20 @@ static ssize_t sys_recvmsg(int sockfd, struct msghdr *msg, int flags) {
 	asm volatile("syscall"
 		     : "=a"(r)
 		     : "0"(__NR_recvmsg), "D"(sockfd), "S"(msg), "d"(flags)
+		     : "rcx", "r11", "memory");
+	return r;
+}
+
+// ssize_t send(int sockfd, const void *buf, size_t count, int flags)
+static ssize_t sys_send(int sockfd, const void *buf, size_t count, int flags) {
+	ssize_t r;
+	register long _flags asm("r10") = flags;
+	register long _unused1 asm("r8") = 0; // destination address
+	register long _unused2 asm("r9") = 0; // address length
+	asm volatile("syscall"
+		     : "=a"(r)
+		     : "0"(__NR_sendto), "D"(sockfd), "S"(buf), "d"(count),
+		       "r"(_flags), "r"(_unused1), "r"(_unused2)
 		     : "rcx", "r11", "memory");
 	return r;
 }
@@ -196,6 +232,20 @@ static struct cmsghdr *xCMSG_NXTHDR(struct msghdr *mhdr, struct cmsghdr *cmsg) {
 	return cmsg;
 }
 
+/*
+  Acknowledge a command to the server with a status code, the raw
+  system call return value: 0 on success or a negative errno value on
+  failure.
+*/
+static void send_reply(int fd, unsigned char code, long status) {
+	struct reply reply = {
+		.version = LD_SO_PROTOCOL_VERSION,
+		.code = code,
+		.status = status,
+	};
+	sys_send(fd, &reply, sizeof(reply), 0);
+}
+
 void _start_c(void);
 
 __attribute__((naked)) void _start(void) {
@@ -246,62 +296,108 @@ void _start_c(void) {
 			.msg_controllen = sizeof(buf)
 		};
 		r = sys_recvmsg(fd, &msg, 0);
-		if (r <= 0)
+		// A full packet must be received
+		if (r != sizeof(p))
 			sys_exit(-1);
 
+		// The protocol version must match
+		if (p.header.version != LD_SO_PROTOCOL_VERSION) {
+			send_reply(fd, p.header.code, -EPROTO);
+			sys_exit(-1);
+		}
+
 		// Process commands from server
-		switch (p.code) {
-		case 'C': // Call
+		switch (p.header.code) {
+		case LD_SO_CMD_CALL: // Call
+			// The called function may not return, so
+			// acknowledge before calling
+			send_reply(fd, p.header.code, 0);
 			asm volatile("call *%0\n"
 				     :
-				     : "r"(p.longval)
+				     : "r"(p.payload.longval)
 				     : "memory");
 			break;
-		case 'E': // Exit
-			sys_exit(p.longval);
+		case LD_SO_CMD_EXIT: // Exit
+			sys_exit(p.payload.longval);
 			break;
-		case 'F': { // File descriptors
+		case LD_SO_CMD_FD: { // File descriptors
+			long status = 0;
 			for (struct cmsghdr *cmsg = CMSG_FIRSTHDR(&msg);
 			     cmsg != NULL; cmsg = xCMSG_NXTHDR(&msg, cmsg)) {
 				if (cmsg->cmsg_level == SOL_SOCKET &&
 				    cmsg->cmsg_type == SCM_RIGHTS) {
-					memcpy(&fds, &CMSG_DATA(cmsg),
-						cmsg->cmsg_len);
+					// Copy only the descriptors, not the header
+					size_t length = cmsg->cmsg_len - CMSG_LEN(0);
+					if (length > sizeof(fds)) {
+						status = -EMSGSIZE;
+						break;
+					}
+					memcpy(&fds, CMSG_DATA(cmsg), length);
 					break;
 				}
 			}
+			send_reply(fd, p.header.code, status);
 			break;
 		}
-		case 'L': // cLose
-			sys_close(fds[p.longval]);
+		case LD_SO_CMD_CLOSE: // cLose
+			r = sys_close(fds[p.payload.longval]);
+			send_reply(fd, p.header.code, r);
 			break;
-		case 'M': // Mmap
-			sys_mmap(p.mmap.addr, p.mmap.length, p.mmap.prot,
-				 p.mmap.flags,
-				 p.mmap.fd == -1 ? -1 : fds[p.mmap.fd],
-				 p.mmap.offset);
+		case LD_SO_CMD_MMAP: { // Mmap
+			long ret = sys_mmap(p.payload.mmap.addr, p.payload.mmap.length,
+					    p.payload.mmap.prot, p.payload.mmap.flags,
+					    p.payload.mmap.fd == -1 ?
+						    -1 : fds[p.payload.mmap.fd],
+					    p.payload.mmap.offset);
+			send_reply(fd, p.header.code, ret < 0 ? ret : 0);
 			break;
-		case 'O': // seccOmp
-			sys_prctl(PR_SET_NO_NEW_PRIVS, 1);
+		}
+		case LD_SO_CMD_MPROTECT: // mProtect
+			r = sys_mprotect(p.payload.mprotect.addr,
+					 p.payload.mprotect.length,
+					 p.payload.mprotect.prot);
+			send_reply(fd, p.header.code, r);
+			break;
+		case LD_SO_CMD_SECCOMP: { // seccOmp
+			r = sys_prctl(PR_SET_NO_NEW_PRIVS, 1);
+			if (r < 0) {
+				send_reply(fd, p.header.code, r);
+				break;
+			}
 
 			struct sock_fprog seccomp;
-			seccomp.len = p.seccomp.len;
-			seccomp.filter = p.seccomp.filter;
-			sys_seccomp(SECCOMP_SET_MODE_FILTER, p.seccomp.flags, &seccomp);
+			seccomp.len = p.payload.seccomp.len;
+			seccomp.filter = p.payload.seccomp.filter;
+			r = sys_seccomp(SECCOMP_SET_MODE_FILTER,
+					p.payload.seccomp.flags, &seccomp);
+			send_reply(fd, p.header.code, r);
 			break;
-		case 'S': // Switch stack
+		}
+		case LD_SO_CMD_SET_FS: // Set thread pointer
+			r = sys_arch_prctl(ARCH_SET_FS, p.payload.longval);
+			send_reply(fd, p.header.code, r);
+			break;
+		case LD_SO_CMD_STACK: // Switch stack
 			// TBD the switch may make the pointers stale
-			memcpy(p.stack.dst, p.stack.src, p.stack.length);
+			memcpy(p.payload.stack.dst, p.payload.stack.src,
+				p.payload.stack.length);
 			asm volatile(
 				"subq %%rsp, %%rbp\n"
 				"subq %0, %%rsp\n"
 				"addq %%rsp, %%rbp\n"
 				:
-				: "r"(p.stack.delta)
+				: "r"(p.payload.stack.delta)
 				: "memory");
+			send_reply(fd, p.header.code, 0);
 			break;
-		case 'U': // mUnmap
-			sys_munmap(p.munmap.addr, p.munmap.length);
+		case LD_SO_CMD_MUNMAP: // mUnmap
+			r = sys_munmap(p.payload.munmap.addr,
+				       p.payload.munmap.length);
+			send_reply(fd, p.header.code, r);
+			break;
+		default:
+			// Unknown command: report and continue
+			send_reply(fd, p.header.code, -ENOSYS);
 			break;
 		}
 	}

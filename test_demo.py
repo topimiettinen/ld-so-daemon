@@ -1,0 +1,62 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: LGPL-2.1-or-later OR BSD-3-Clause
+# Co-Developed: Vibe + GLM (Mistral AI)
+"""End-to-end test: start the server, run the client and check its output."""
+
+import subprocess
+import sys
+import time
+
+TIMEOUT = 60
+
+
+def main():
+    server_path, client_path = sys.argv[1], sys.argv[2]
+
+    server = subprocess.Popen([server_path])
+    try:
+        deadline = time.monotonic() + TIMEOUT
+        output = None
+        while time.monotonic() < deadline:
+            if server.poll() is not None:
+                sys.exit('Server exited early with code %d'
+                         % server.returncode)
+
+            try:
+                result = subprocess.run([client_path],
+                                        capture_output=True,
+                                        timeout=TIMEOUT)
+            except subprocess.TimeoutExpired:
+                break
+
+            if result.stdout:
+                output = result.stdout
+                break
+
+            # The server may not have started listening yet
+            time.sleep(0.2)
+
+        if output is None or b'Hello World from ld-so-daemon!' not in output:
+            sys.exit('Client did not produce the expected output')
+
+        text = output.decode('utf-8', 'replace')
+        relocated_maps = [line for line in text.splitlines()
+                          if '/memfd:ld-so-server relocations' in line]
+        if not any(' r--p ' in line for line in relocated_maps):
+            sys.exit('No read-only RELRO mapping found')
+        if not any(' rw-p ' in line for line in relocated_maps):
+            sys.exit('No runtime writable mapping found')
+
+        print(text)
+    finally:
+        server.terminate()
+        try:
+            server.wait(timeout=TIMEOUT)
+        except subprocess.TimeoutExpired:
+            server.kill()
+
+    sys.exit(0)
+
+
+if __name__ == '__main__':
+    main()

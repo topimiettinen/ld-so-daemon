@@ -74,3 +74,13 @@ test_2 = executable('test_2',
     '-DFORCE_CLIENT="@0@"'.format(meson.build_root() / client_exe)
   ]
 )
+
+
+if get_option('b_coverage') != true and get_option('b_sanitize') == 'none'
+  test('demo', find_program('python3'),
+    args: [meson.source_root() / 'test_demo.py',
+           test_2.full_path(),
+           meson.build_root() / client_exe],
+    depends: [mytarget],
+  )
+endif

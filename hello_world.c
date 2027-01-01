@@ -13,11 +13,12 @@ char foo[8192];
 
 // relocations
 const char msg[] = "Hello World from ld-so-daemon!\n/proc/self/maps:\n";
-size_t msg_size = sizeof(msg);
+volatile size_t msg_size = sizeof(msg);
 const char *ptr = msg;
 
 // First function started from kernel
 void _start(void) {
+	msg_size = sizeof(msg);
 	sys_write(STDOUT_FILENO, ptr, msg_size);
 
 	int fd = sys_open("/proc/self/maps", O_RDONLY | O_NOCTTY | O_CLOEXEC, 0);
