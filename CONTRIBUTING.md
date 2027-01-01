@@ -24,7 +24,7 @@ a trailer line such as:
     Co-Developed: Vibe + GLM (Mistral AI)
 
 Contributions are accepted under the project licenses,
-LGPL-2.1-or-later OR BSD-3-Clause, see the `LICENSES/` directory.
+LGPL-2.1-or-later OR BSD-3-Clause, see the top-level `LICENSE.*` files.
 
 ## Code style
 
