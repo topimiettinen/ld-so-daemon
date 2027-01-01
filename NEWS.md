@@ -18,4 +18,4 @@ simple freestanding client and a more complex server.
   profile
 - CI builds with gcc and clang, runs the end-to-end demo test,
   builds the servers with UBSan, and analyzes the code with CodeQL,
-  Flawfinder, SonarCloud and zizmor
+  SonarCloud and zizmor
