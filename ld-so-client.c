@@ -196,8 +196,15 @@ static struct cmsghdr *xCMSG_NXTHDR(struct msghdr *mhdr, struct cmsghdr *cmsg) {
 	return cmsg;
 }
 
+void _start_c(void);
+
+__attribute__((naked)) void _start(void) {
+	asm volatile("andq $-16, %rsp\n"
+		     "call _start_c\n");
+}
+
 // First function started from kernel
-void _start(void) {
+void _start_c(void) {
 	int r;
 
 	// Connect to server's UNIX socket
