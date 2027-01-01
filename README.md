@@ -66,23 +66,23 @@ $ ./builddir/test_2 &
 $ ./builddir/ld-so-client
 Hello World from ld-so-daemon!
 /proc/self/maps:
-b26bc027000-b26bc028000 ---p 00000000 00:00 0 
+b26bc027000-b26bc028000 ---p 00000000 00:00 0
 b26bc028000-b26bc029000 r--p 00000000 fe:03 5901936                      /home/topi/ld-so-daemon.git/builddir/test_1
 b26bc029000-b26bc02a000 r-xp 00001000 fe:03 5901936                      /home/topi/ld-so-daemon.git/builddir/test_1
 b26bc02a000-b26bc02b000 r--p 00002000 fe:03 5901936                      /home/topi/ld-so-daemon.git/builddir/test_1
 b26bc02b000-b26bc02d000 rw-p 00000000 00:01 5223                         /memfd:ld-so-server relocations (deleted)
-b26bc02d000-b26bc02f000 rw-p 00000000 00:00 0 
-b26bc02f000-b26bc030000 ---p 00000000 00:00 0 
-3e4f27627000-3e4f27628000 ---p 00000000 00:00 0 
-3e4f27628000-3e4f27828000 rw-p 00000000 00:00 0 
-3e4f27828000-3e4f27829000 ---p 00000000 00:00 0 
-7acab441f000-7acab4420000 ---p 00000000 00:00 0 
+b26bc02d000-b26bc02f000 rw-p 00000000 00:00 0
+b26bc02f000-b26bc030000 ---p 00000000 00:00 0
+3e4f27627000-3e4f27628000 ---p 00000000 00:00 0
+3e4f27628000-3e4f27828000 rw-p 00000000 00:00 0
+3e4f27828000-3e4f27829000 ---p 00000000 00:00 0
+7acab441f000-7acab4420000 ---p 00000000 00:00 0
 7acab4420000-7acab4421000 r--p 00000000 fe:03 5902760                    /home/topi/ld-so-daemon.git/builddir/libtest_1_lib.so
 7acab4421000-7acab4422000 r-xp 00001000 fe:03 5902760                    /home/topi/ld-so-daemon.git/builddir/libtest_1_lib.so
 7acab4422000-7acab4423000 r--p 00002000 fe:03 5902760                    /home/topi/ld-so-daemon.git/builddir/libtest_1_lib.so
 7acab4423000-7acab4424000 rw-p 00000000 00:01 5221                       /memfd:ld-so-server relocations (deleted)
-7acab4424000-7acab4425000 ---p 00000000 00:00 0 
-7ffff7ff4000-7ffff7ff5000 ---p 00000000 00:00 0 
+7acab4424000-7acab4425000 ---p 00000000 00:00 0
+7ffff7ff4000-7ffff7ff5000 ---p 00000000 00:00 0
 7ffff7ff5000-7ffff7ff9000 r--p 00000000 00:00 0                          [vvar]
 7ffff7ff9000-7ffff7ffb000 r-xp 00000000 00:00 0                          [vdso]
 7ffff7ffb000-7ffff7ffc000 r--p 00000000 fe:03 5901909                    /home/topi/ld-so-daemon.git/builddir/ld-so-client
@@ -90,11 +90,11 @@ b26bc02f000-b26bc030000 ---p 00000000 00:00 0
 7ffff7ffd000-7ffff7ffe000 r--p 00002000 fe:03 5901909                    /home/topi/ld-so-daemon.git/builddir/ld-so-client
 7ffff7ffe000-7ffff7fff000 rw-p 00002000 fe:03 5901909                    /home/topi/ld-so-daemon.git/builddir/ld-so-client
 ```
-[![SPDX-License-Identifier: LGPL-2.1-or-later](https://img.shields.io/static/v1?label=SPDX-License-Identifier&message=LGPL-2.1-or-later&color=blue&logo=open-source-initiative&logoColor=white&logoWidth=10&style=flat-square)](LICENSES/LGPL-2.1-or-later.txt)
-[![SPDX-License-Identifier: BSD-3-Clause](https://img.shields.io/static/v1?label=SPDX-License-Identifier&message=BSD-3-Clause&color=blue&logo=open-source-initiative&logoColor=white&logoWidth=10&style=flat-square)](LICENSES/BSD-3-Clause.txt)
+[![SPDX-License-Identifier: LGPL-2.1-or-later](https://img.shields.io/static/v1?label=SPDX-License-Identifier&message=LGPL-2.1-or-later&color=blue&logo=open-source-initiative&logoColor=white&logoWidth=10&style=flat-square)](LICENSE.LGPL2.1)
+[![SPDX-License-Identifier: BSD-3-Clause](https://img.shields.io/static/v1?label=SPDX-License-Identifier&message=BSD-3-Clause&color=blue&logo=open-source-initiative&logoColor=white&logoWidth=10&style=flat-square)](LICENSE.BSD3)
 
-`ld-so-daemon` is licensed with either [LGPL 2.1 (or later)](LICENSES/LGPL-2.1-or-later.txt) or [BSD 3-clause](LICENSES/BSD-3-Clause.txt) licenses.
-Directory LICENCES contains the license texts.
+`ld-so-daemon` is licensed with either [LGPL 2.1 (or later)](LICENSE.LGPL2.1) or [BSD 3-clause](LICENSE.BSD3) licenses.
+The top-level LICENSE.* files contain the license texts.
 SPDX License Identifiers can be found in source files.
 
 # Documentation
