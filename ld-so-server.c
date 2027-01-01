@@ -17,10 +17,12 @@
 #include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <sys/epoll.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <sys/un.h>
 #include <systemd/sd-daemon.h>
 #include <systemd/sd-login.h>
@@ -29,8 +31,9 @@
 
 #define MAX_EVENTS 10
 #define MAX_FILES 256
-#define STD_MAPS 5 // vvar + vvar_vclock + vdso + stack + heap
+#define STD_MAPS 6 // vvar + vvar_vclock + vdso + vsyscall + stack + heap
 #define MAX_MAPS (MAX_FILES + STD_MAPS)
+#define MAX_MAPPING_RANGES 3
 
 //#define DEBUG 1
 //#define DEBUG_RND_ADDR 1
@@ -76,10 +79,19 @@ struct mapping {
 	unsigned long start, stop;
 };
 
+struct mapping_range {
+	unsigned long start, stop;
+	int prot;
+	off_t offset;
+};
+
 struct mmap_list {
 	struct mmap_args mmap;
 	int our_fd;
 	void *our_mmap;
+	int file_id;
+	struct mapping_range ranges[MAX_MAPPING_RANGES];
+	size_t n_ranges;
 	struct mmap_list *next;
 };
 
@@ -108,6 +120,7 @@ struct client_info {
 static unsigned long random_address_mask;
 static int getrandom_bytes;
 static int user_va_space_bits;
+static bool selinux_enabled;
 
 // Set socket nonblocking
 static void set_nonblock(int fd) {
@@ -201,8 +214,17 @@ retry:
 	}
 }
 
-// Send a packet, possibly also file descriptors (one ATM)
-static int send_packet(struct client_info *client, struct packet *p, int fd) {
+// Initialize a command packet
+static void init_packet(struct packet *p, char code) {
+	memset(p, 0, sizeof(*p));
+	p->header.version = LD_SO_PROTOCOL_VERSION;
+	p->header.code = code;
+	p->header.payload_length = sizeof(p->payload);
+}
+
+// Send a packet, possibly also file descriptors (one ATM), without
+// waiting for a reply
+static int send_packet_noack(struct client_info *client, struct packet *p, int fd) {
 	union {
 		/* Flawfinder: ignore */
 		char buf[CMSG_SPACE(sizeof(fd))];
@@ -236,82 +258,184 @@ static int send_packet(struct client_info *client, struct packet *p, int fd) {
 	return 0;
 }
 
+// Read a status reply from the client
+static int recv_reply(struct client_info *client, const struct packet *p) {
+	struct reply reply;
+	char *buf = (char *)&reply;
+	size_t got = 0;
+
+	while (got < sizeof(reply)) {
+		ssize_t r = recv(client->fd, buf + got, sizeof(reply) - got, 0);
+		if (r < 0 && errno == EINTR)
+			continue;
+		if (r <= 0)
+			return -ECONNRESET;
+		got += r;
+	}
+
+	if (reply.version != LD_SO_PROTOCOL_VERSION ||
+	    reply.code != p->header.code)
+		return -EPROTO;
+
+	return reply.status;
+}
+
+// Send a command and check the client's status reply
+static int send_command(struct client_info *client, struct packet *p, int fd) {
+	int r = send_packet_noack(client, p, fd);
+	if (r < 0)
+		return r;
+	return recv_reply(client, p);
+}
+
 // Send a file descriptor
 static int send_fd(struct client_info *client, int fd) {
-	struct packet p = {
-		.code = 'F',
-	};
-	return send_packet(client, &p, fd);
+	struct packet p;
+	init_packet(&p, LD_SO_CMD_FD);
+	return send_command(client, &p, fd);
 }
 
 // Send Call command
 static int send_call(struct client_info *client, unsigned long address) {
-	struct packet p = {
-		.code = 'C',
-		.longval = address,
-	};
-	return send_packet(client, &p, -1);
+	struct packet p;
+	init_packet(&p, LD_SO_CMD_CALL);
+	p.payload.longval = address;
+	return send_command(client, &p, -1);
 }
 
 // Send cLose command
 static int send_close(struct client_info *client, int fd) {
-	struct packet p = {
-		.code = 'L',
-		.longval = fd,
-	};
-	return send_packet(client, &p, -1);
+	struct packet p;
+	init_packet(&p, LD_SO_CMD_CLOSE);
+	p.payload.longval = fd;
+	return send_command(client, &p, -1);
 }
 
 // Send Mmap command
 static int send_mmap(struct client_info *client, void *addr,
 		     size_t length, int prot, int flags, int fd,
 		     off_t offset) {
-	struct packet p = {
-		.code = 'M',
-		.mmap.addr = addr,
-		.mmap.length = length,
-		.mmap.prot = prot,
-		.mmap.flags = flags,
-		.mmap.fd = fd,
-		.mmap.offset = offset,
-	};
-	return send_packet(client, &p, -1);
+	struct packet p;
+	init_packet(&p, LD_SO_CMD_MMAP);
+	p.payload.mmap.addr = addr;
+	p.payload.mmap.length = length;
+	p.payload.mmap.prot = prot;
+	p.payload.mmap.flags = flags;
+	p.payload.mmap.fd = fd;
+	p.payload.mmap.offset = offset;
+	return send_command(client, &p, -1);
 }
 
 // Send mUnmap command
 static int send_munmap(struct client_info *client,
 		       unsigned long start, size_t length) {
-	struct packet p = {
-		.code = 'U',
-		.munmap.addr = (void *)start,
-		.munmap.length = length,
-	};
-	return send_packet(client, &p, -1);
+	struct packet p;
+	init_packet(&p, LD_SO_CMD_MUNMAP);
+	p.payload.munmap.addr = (void *)start;
+	p.payload.munmap.length = length;
+	return send_command(client, &p, -1);
+}
+
+// Send mProtect command
+static int send_mprotect(struct client_info *client, void *addr,
+			 size_t length, int prot) {
+	struct packet p;
+	init_packet(&p, LD_SO_CMD_MPROTECT);
+	p.payload.mprotect.addr = addr;
+	p.payload.mprotect.length = length;
+	p.payload.mprotect.prot = prot;
+	return send_command(client, &p, -1);
 }
 
 // Send seccOmp command
 static int send_seccomp(struct client_info *client,
 			unsigned short len, void *filter, unsigned int flags) {
-	struct packet p = {
-		.code = 'O',
-		.seccomp.len = len,
-		.seccomp.filter = filter,
-		.seccomp.flags = flags,
-	};
-	return send_packet(client, &p, -1);
+	struct packet p;
+	init_packet(&p, LD_SO_CMD_SECCOMP);
+	p.payload.seccomp.len = len;
+	p.payload.seccomp.filter = filter;
+	p.payload.seccomp.flags = flags;
+	return send_command(client, &p, -1);
 }
 
 // Send Switch stack
 static int send_switch_stack(struct client_info *client, void *dst, void *src,
 			     size_t length, unsigned long delta) {
-	struct packet p = {
-		.code = 'S',
-		.stack.dst = dst,
-		.stack.src = src,
-		.stack.length = length,
-		.stack.delta = delta,
-	};
-	return send_packet(client, &p, -1);
+	struct packet p;
+	init_packet(&p, LD_SO_CMD_STACK);
+	p.payload.stack.dst = dst;
+	p.payload.stack.src = src;
+	p.payload.stack.length = length;
+	p.payload.stack.delta = delta;
+	return send_command(client, &p, -1);
+}
+
+/*
+  Make all writable file backed segments of a loaded file read-only,
+  as explicitly requested by a profile W directive. By default only
+  pages covered by PT_GNU_RELRO are read-only.
+*/
+static int protect_writable_segments(struct client_info *client,
+				     unsigned long their_base, int file_id) {
+	int ret = 0;
+
+	for (struct mmap_list *l = client->mmaps; l; l = l->next) {
+		// Only file backed segments, not BSS
+		if (l->file_id != file_id || l->mmap.fd == -1 ||
+		    !(l->mmap.prot & PROT_WRITE))
+			continue;
+
+		void *addr = (void *)(their_base + (unsigned long)l->mmap.addr);
+		int prot = l->mmap.prot & ~PROT_WRITE;
+		int r = send_mprotect(client, addr, l->mmap.length, prot);
+		if (r < 0) {
+			fprintf(stderr, "mprotect %p: %s\n", addr,
+				strerror(-r));
+			ret = r;
+		}
+	}
+	return ret;
+}
+
+static int classify_page(const struct mmap_list *l, unsigned long addr,
+			 unsigned long relro_start, unsigned long relro_end) {
+	int prot = l->mmap.prot;
+
+	if (addr >= relro_start && addr < relro_end)
+		prot &= ~PROT_WRITE;
+	return prot;
+}
+
+static size_t classify_segment(struct mmap_list *l, unsigned long relro_start,
+			       unsigned long relro_end) {
+	unsigned long start = (unsigned long)l->mmap.addr;
+	unsigned long end = start + PAGE_ALIGN_UP(l->mmap.length);
+	size_t count = 0;
+
+	if (l->mmap.fd == -1 || !(l->mmap.prot & PROT_WRITE)) {
+		l->ranges[0].start = start;
+		l->ranges[0].stop = start + l->mmap.length;
+		l->ranges[0].prot = l->mmap.prot;
+		l->ranges[0].offset = l->mmap.offset;
+		return 1;
+	}
+
+	while (start < end) {
+		int prot = classify_page(l, start, relro_start, relro_end);
+		unsigned long stop = start + PAGE_SIZE;
+
+		while (stop < end &&
+		       classify_page(l, stop, relro_start, relro_end) == prot)
+			stop += PAGE_SIZE;
+		assert(count < MAX_MAPPING_RANGES);
+		l->ranges[count].start = start;
+		l->ranges[count].stop = stop;
+		l->ranges[count].prot = prot;
+		l->ranges[count].offset = start - (unsigned long)l->mmap.addr;
+		count++;
+		start = stop;
+	}
+	return count;
 }
 
 static void dump_symbols(const struct client_info *client) {
@@ -451,18 +575,22 @@ finish:
   Install seccomp filters to only allow system calls from executable
   segments.
 */
-static void add_seccomp(struct client_info *client) {
+static int add_seccomp(struct client_info *client) {
 	struct sock_filter *filter = NULL;
 	unsigned int count = 0;
+	int seccomp_fd = -1;
+	int ret = -1;
 	int r;
 
 	for (unsigned int i = 0; i < client->n_exec_maps; i++) {
 		DPRINTF("seccomping %lx ... %lx\n",
-				 client->exec_maps[i].start, client->exec_maps[i].stop);
+				client->exec_maps[i].start, client->exec_maps[i].stop);
 		unsigned long start = client->exec_maps[i].start;
 		unsigned long stop = client->exec_maps[i].stop;
 		count += 7;
 		filter = realloc(filter, sizeof(struct sock_filter) * count);
+		if (!filter)
+			goto finish;
 		// TODO endianness
 		// Compare MSW of IP to this segment
 		filter[count - 7] = (struct sock_filter)
@@ -492,6 +620,8 @@ static void add_seccomp(struct client_info *client) {
 	}
 	count++;
 	filter = realloc(filter, sizeof(struct sock_filter) * count);
+	if (!filter)
+		goto finish;
 	// No match: kill
 	filter[count - 1] = (struct sock_filter)
 		BPF_STMT(BPF_RET + BPF_K, SECCOMP_RET_KILL_PROCESS);
@@ -499,32 +629,33 @@ static void add_seccomp(struct client_info *client) {
 	for (unsigned int i = 0; i < count; i++)
 		DPRINTF("code 0x%x jt %d jf %d k %x\n", filter[i].code, filter[i].jt, filter[i].jf, filter[i].k);
 
-	int seccomp_fd = memfd_create("ld-so-server seccomp", MFD_CLOEXEC);
+	seccomp_fd = memfd_create("ld-so-server seccomp", MFD_CLOEXEC);
 	if (seccomp_fd < 0) {
 		perror("memfd_create");
-		return;
+		goto finish;
 	}
 
 	size_t seccomp_length = sizeof(struct sock_filter) * count;
 	r = ftruncate(seccomp_fd, seccomp_length);
 	if (r < 0) {
 		perror("ftruncate");
-		return;
+		goto finish;
 	}
 
 	ssize_t nwritten = pwrite(seccomp_fd, filter, seccomp_length, 0);
 	if (nwritten < 0) {
 		perror("pwrite");
-		return;
+		goto finish;
 	}
 
 	r = send_fd(client, seccomp_fd);
 	if (r < 0) {
 		fprintf(stderr, "send_fd: %s\n", strerror(-r));
-		return;
+		goto finish;
 	}
 
 	close(seccomp_fd);
+	seccomp_fd = -1;
 
 	unsigned long seccomp_base = get_free_address(client, seccomp_length);
 
@@ -532,31 +663,39 @@ static void add_seccomp(struct client_info *client) {
 		      MAP_FIXED_NOREPLACE | MAP_PRIVATE, 0, 0);
 	if (r < 0) {
 		fprintf(stderr, "send_mmap: %s\n", strerror(-r));
-		return;
+		goto finish;
 	}
 
 	r = send_close(client, 0);
 	if (r < 0) {
-		fprintf(stderr, "send_mmap: %s\n", strerror(-r));
-		return;
+		fprintf(stderr, "send_close: %s\n", strerror(-r));
+		goto finish;
 	}
 
 	r = send_seccomp(client, count, (void *)seccomp_base, SECCOMP_FILTER_FLAG_LOG);
 	if (r < 0) {
 		fprintf(stderr, "send_seccomp: %s\n", strerror(-r));
-		return;
+		goto finish;
 	}
 
 	r = send_munmap(client, seccomp_base, seccomp_length);
 	if (r < 0) {
 		fprintf(stderr, "send_munmap: %s\n", strerror(-r));
-		return;
+		goto finish;
 	}
+
+	// All OK
+	ret = 0;
+finish:
+	free(filter);
+	if (seccomp_fd >= 0)
+		close(seccomp_fd);
+	return ret;
 }
 
 // Process ELF relocations
-static unsigned long process_relocations(struct client_info *client, int fd,
-					 size_t stat_length, bool call) {
+static unsigned long process_relocations(struct client_info *client, int file_id,
+					 int fd, size_t stat_length, bool call) {
 	int r;
 	unsigned long ret = -1;
 	void *image = mmap(NULL, stat_length, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0);
@@ -573,10 +712,17 @@ static unsigned long process_relocations(struct client_info *client, int fd,
 
 	// Check ELF segments
 	unsigned long max_addr = 0;
+	unsigned long relro_start = 0, relro_end = 0;
 	struct mmap_list *list = NULL, *tail = NULL;
 	for (unsigned int i = 0; i < elf_header->e_phnum; i++) {
 		Elf64_Phdr *elf_segment = (void *)((unsigned long)image +
 						   elf_header->e_phoff + elf_header->e_phentsize * i);
+
+		if (elf_segment->p_type == PT_GNU_RELRO) {
+			relro_start = elf_segment->p_vaddr & PAGE_MASK;
+			relro_end = PAGE_ALIGN_UP(elf_segment->p_vaddr +
+						  elf_segment->p_memsz);
+		}
 
 		// TODO check if ELF headers and dynamic stuff is only
 		// needed by server and not in client
@@ -607,6 +753,7 @@ static unsigned long process_relocations(struct client_info *client, int fd,
 			new->mmap.fd = 0;
 			new->mmap.offset = offset;
 			new->our_fd = fd;
+			new->file_id = file_id;
 			new->next = list;
 			list = new;
 			if (!tail)
@@ -625,6 +772,7 @@ static unsigned long process_relocations(struct client_info *client, int fd,
 				bss->mmap.fd = -1;
 				bss->mmap.offset = 0;
 				bss->our_fd = -1;
+				bss->file_id = file_id;
 				bss->next = list;
 				list = bss;
 			}
@@ -717,6 +865,9 @@ static unsigned long process_relocations(struct client_info *client, int fd,
 		}
 	}
 
+	for (struct mmap_list *l = list; l; l = l->next)
+		l->n_ranges = classify_segment(l, relro_start, relro_end);
+
 	unsigned long low = ULONG_MAX, high = 0;
 	unsigned long exec_low = ULONG_MAX, exec_high = 0;
 	// Send file descriptors and mmap commands to client
@@ -731,12 +882,25 @@ static unsigned long process_relocations(struct client_info *client, int fd,
 
 		// TODO only send descriptors once, there's probably
 		// only two per file
-		if (l->mmap.fd != -1)
-			send_fd(client, l->our_fd);
+		if (l->mmap.fd != -1) {
+			r = send_fd(client, l->our_fd);
+			if (r < 0) {
+				fprintf(stderr, "send_fd: %s\n", strerror(-r));
+				goto finish;
+			}
+		}
 
-		send_mmap(client, (void *)(their_base + (unsigned long)l->mmap.addr),
-			  l->mmap.length, l->mmap.prot, l->mmap.flags,
-			  l->mmap.fd, l->mmap.offset);
+		for (size_t i = 0; i < l->n_ranges; i++) {
+			struct mapping_range *range = &l->ranges[i];
+
+			r = send_mmap(client, (void *)(their_base + range->start),
+				      range->stop - range->start, range->prot,
+				      l->mmap.flags, l->mmap.fd, range->offset);
+			if (r < 0) {
+				fprintf(stderr, "send_mmap: %s\n", strerror(-r));
+				goto finish;
+			}
+		}
 
 		if (low > their_base + (unsigned long)l->mmap.addr)
 			low = their_base + (unsigned long)l->mmap.addr;
@@ -750,15 +914,29 @@ static unsigned long process_relocations(struct client_info *client, int fd,
 				exec_high = their_base + (unsigned long)l->mmap.addr + l->mmap.length;
 		}
 
-		if (l->mmap.fd != -1)
-			send_close(client, l->mmap.fd);
+		if (l->mmap.fd != -1) {
+			r = send_close(client, l->mmap.fd);
+			if (r < 0) {
+				fprintf(stderr, "send_close: %s\n", strerror(-r));
+				goto finish;
+			}
+		}
 	}
 
-	// Map guard pages
-	send_mmap(client, (void *)(low - PAGE_SIZE), PAGE_SIZE, PROT_NONE,
-		  MAP_ANONYMOUS | MAP_FIXED_NOREPLACE | MAP_PRIVATE, -1, 0);
-	send_mmap(client, (void *)high, PAGE_SIZE, PROT_NONE,
-		  MAP_ANONYMOUS | MAP_FIXED_NOREPLACE | MAP_PRIVATE, -1, 0);
+	// Map guard pages, the mappings may end mid-page
+	high = PAGE_ALIGN_UP(high);
+	r = send_mmap(client, (void *)(low - PAGE_SIZE), PAGE_SIZE, PROT_NONE,
+		      MAP_ANONYMOUS | MAP_FIXED_NOREPLACE | MAP_PRIVATE, -1, 0);
+	if (r < 0) {
+		fprintf(stderr, "send_mmap: %s\n", strerror(-r));
+		goto finish;
+	}
+	r = send_mmap(client, (void *)high, PAGE_SIZE, PROT_NONE,
+		      MAP_ANONYMOUS | MAP_FIXED_NOREPLACE | MAP_PRIVATE, -1, 0);
+	if (r < 0) {
+		fprintf(stderr, "send_mmap: %s\n", strerror(-r));
+		goto finish;
+	}
 
 	if (list) {
 		tail->next = client->mmaps;
@@ -777,9 +955,15 @@ static unsigned long process_relocations(struct client_info *client, int fd,
 	}
 
 	if (call) {
-		add_seccomp(client);
+		r = add_seccomp(client);
+		if (r < 0)
+			goto finish;
 
-		send_call(client, their_base + elf_header->e_entry);
+		r = send_call(client, their_base + elf_header->e_entry);
+		if (r < 0) {
+			fprintf(stderr, "send_call: %s\n", strerror(-r));
+			goto finish;
+		}
 	}
 
 	ret = their_base;
@@ -787,8 +971,9 @@ finish:
 	return ret;
 }
 
-// Check file properties and send a file descriptor of it if OK
-static unsigned long process_file(struct client_info *client, const char *file, bool call) {
+// Check file properties and process it if OK
+static unsigned long process_file(struct client_info *client, int file_id,
+				  const char *file, bool call) {
 	int r;
 	unsigned long ret = -1;
 
@@ -822,29 +1007,31 @@ static unsigned long process_file(struct client_info *client, const char *file, 
 	}
 
 	// Check if client domain is allowed to execute the file
-	char *filecon;
-	r = fgetfilecon_raw(fd, &filecon);
-	if (r < 0)
-		goto finish;
+	if (selinux_enabled) {
+		char *filecon;
+		r = fgetfilecon_raw(fd, &filecon);
+		if (r < 0)
+			goto finish;
 
-	r = selinux_check_access(client->pidcon, filecon, "file", "execute",
-				 NULL);
-	// TODO maybe more checks like:
-	// file { open read map }
-	// process { execheap execmem execmod execstack }
+		r = selinux_check_access(client->pidcon, filecon, "file", "execute",
+					 NULL);
+		freecon(filecon);
 
-	// TODO remove #if 0: fix check above to consider also
-	// whether the domain is permissive
+		// TODO maybe more checks like:
+		// file { open read map }
+		// process { execheap execmem execmod execstack }
+
+		// TODO remove #if 0: fix check above to consider also
+		// whether the domain is permissive
 #if 0
-	if (r < 0)
-		goto finish;
+		if (r < 0)
+			goto finish;
 #endif
+	}
 
-	ret = process_relocations(client, fd, st.st_size, call);
+	ret = process_relocations(client, file_id, fd, st.st_size, call);
 	if (ret < 0)
 		goto finish;
-
-	send_fd(client, fd);
 
 finish:
 	close(fd);
@@ -854,6 +1041,7 @@ finish:
 
 // Load a profile file
 static bool process_profile(struct client_info *client, const char *prefix) {
+	int r;
 #ifdef FORCE_UNIT
 	// Test use
 	/* Flawfinder: ignore */
@@ -863,8 +1051,8 @@ static bool process_profile(struct client_info *client, const char *prefix) {
 	/* Flawfinder: ignore */
 	char path[4096];
 
-	int r = snprintf(path, sizeof(path), "%s/ld.so.daemon/%s.profile",
-			 prefix, client->unit);
+	r = snprintf(path, sizeof(path), "%s/ld.so.daemon/%s.profile",
+		     prefix, client->unit);
 	if (r < 0 || r > sizeof(path))
 		return false;
 
@@ -909,8 +1097,30 @@ static bool process_profile(struct client_info *client, const char *prefix) {
 			bool call = false;
 			if (*line == 'E')
 				call = true;
-			base[file_id] = process_file(client, endptr, call);
+			base[file_id] = process_file(client, file_id, endptr, call);
+			if (base[file_id] == (unsigned long)-1)
+				fprintf(stderr, "Can't load file %d: %s\n",
+					file_id, endptr);
 			DPRINTF("mmap base[%d] %lx\n", file_id, base[file_id]);
+			break;
+		}
+		case 'W': { // make Writable segments read-only
+			assert(len > 2);
+			char *endptr;
+			int file_id = strtoul(line + 2, &endptr, 0);
+			assert(endptr > line + 2);
+			assert(file_id >= 0 && file_id < MAX_FILES);
+			if (base[file_id] == 0 ||
+			    base[file_id] == (unsigned long)-1) {
+				fprintf(stderr, "File %d not loaded, can't protect\n",
+					file_id);
+				break;
+			}
+			r = protect_writable_segments(client, base[file_id],
+						       file_id);
+			if (r < 0)
+				fprintf(stderr, "Can't protect file %d: %s\n",
+					file_id, strerror(-r));
 			break;
 		}
 		default:
@@ -951,14 +1161,26 @@ static void process_profiles(struct client_info *client) {
 }
 
 // Install guard pages around DSOs with mmap(..., PROT_NONE, ...)
-static void add_guards(struct client_info *client,
-		       unsigned long start, size_t length) {
-	send_mmap(client, (void *)(start - PAGE_SIZE), PAGE_SIZE, PROT_NONE,
-		  MAP_ANONYMOUS | MAP_FIXED_NOREPLACE | MAP_PRIVATE, -1, 0);
-	if (length)
-		send_mmap(client, (void *)(start + length), PAGE_SIZE, PROT_NONE,
-			  MAP_ANONYMOUS | MAP_FIXED_NOREPLACE | MAP_PRIVATE,
-			  -1, 0);
+static int add_guards(struct client_info *client,
+		      unsigned long start, size_t length) {
+	int r = send_mmap(client, (void *)(start - PAGE_SIZE), PAGE_SIZE, PROT_NONE,
+			  MAP_ANONYMOUS | MAP_FIXED_NOREPLACE | MAP_PRIVATE, -1, 0);
+	// Adjacent segments may already occupy the guard page
+	if (r < 0 && r != -EEXIST) {
+		fprintf(stderr, "send_mmap: %s\n", strerror(-r));
+		return r;
+	}
+	if (length) {
+		r = send_mmap(client, (void *)(start + length), PAGE_SIZE, PROT_NONE,
+			      MAP_ANONYMOUS | MAP_FIXED_NOREPLACE | MAP_PRIVATE,
+			      -1, 0);
+		// Adjacent segments may already occupy the guard page
+		if (r < 0 && r != -EEXIST) {
+			fprintf(stderr, "send_mmap: %s\n", strerror(-r));
+			return r;
+		}
+	}
+	return 0;
 }
 
 /*
@@ -969,6 +1191,7 @@ static void add_guards(struct client_info *client,
 */
 static unsigned long process_stack(struct client_info *client,
 				   unsigned long start, size_t length) {
+	int r;
 	// TODO check RLIMIT_STACK but 2MB should be good enough for
 	// all apps and a fully allocated stack is better for
 	// randomization, or make this configurable per client
@@ -976,41 +1199,57 @@ static unsigned long process_stack(struct client_info *client,
 	unsigned long addr = get_free_address(client, new_length);
 
 	// Map a new stack
-	send_mmap(client, (void *)addr, new_length, PROT_READ | PROT_WRITE,
-		  MAP_ANONYMOUS | MAP_FIXED_NOREPLACE | MAP_PRIVATE,
-		  -1, 0);
+	r = send_mmap(client, (void *)addr, new_length, PROT_READ | PROT_WRITE,
+		      MAP_ANONYMOUS | MAP_FIXED_NOREPLACE | MAP_PRIVATE,
+		      -1, 0);
+	if (r < 0) {
+		fprintf(stderr, "send_mmap: %s\n", strerror(-r));
+		return (unsigned long)-1;
+	}
 
 	// Switch to new stack
 	// delta = old_stack_top - new_stack_top
 	unsigned long delta = (start + length) - (addr + new_length);
-	send_switch_stack(client, (void *)(addr + new_length - length),
-			  (void *)start, length, delta);
+	r = send_switch_stack(client, (void *)(addr + new_length - length),
+			      (void *)start, length, delta);
+	if (r < 0) {
+		fprintf(stderr, "send_switch_stack: %s\n", strerror(-r));
+		return (unsigned long)-1;
+	}
 
 	// Unmap old stack
-	send_munmap(client, start, length);
+	r = send_munmap(client, start, length);
+	if (r < 0) {
+		fprintf(stderr, "send_munmap: %s\n", strerror(-r));
+		return (unsigned long)-1;
+	}
 
-	add_guards(client, addr, new_length);
+	if (add_guards(client, addr, new_length) < 0)
+		return (unsigned long)-1;
+
 	return 0;
 }
 
 /*
   Check that /proc/$CLIENT/exe points to our client.
 */
-static int check_pid_exe(struct client_info *client, pid_t pid) {
+static bool check_pid_exe(struct client_info *client, pid_t pid) {
 	int r;
 	/* Flawfinder: ignore */
 	char path[4096];
 
 	r = snprintf(path, sizeof(path), "/proc/%d/exe", pid);
 	if (r >= sizeof(path))
-		return -1;
+		return false;
 
 	/* Flawfinder: ignore */
 	char buf[PATH_MAX];
 	/* Flawfinder: ignore */
-	r = readlink(path, buf, sizeof(buf));
-	if (r < 0 || r == sizeof(buf))
+	r = readlink(path, buf, sizeof(buf) - 1);
+	if (r < 0)
 		return false;
+	// readlink() doesn't NUL terminate the result
+	buf[r] = '\0';
 
 	// TBD: assumes that the server can access the client exe,
 	// need not be true
@@ -1034,12 +1273,10 @@ static int check_pid_exe(struct client_info *client, pid_t pid) {
 
   [stack] segments are relocated (TBD, could be too fragile)
 
-  [vvar], [vvar_vclock] and [vdso] segments are not touched (TBD, check if
-  they are relocatable)
+  [vvar], [vvar_vclock] and [vdso] segments are not relocated and get
+  guard pages. [vsyscall] is left untouched.
 
   Other segments must point to our client executable.
-
-  Guard pages are added around segments.
 */
 static int check_pid_maps(struct client_info *client, pid_t pid, bool process) {
 	int r;
@@ -1106,16 +1343,26 @@ static int check_pid_maps(struct client_info *client, pid_t pid, bool process) {
 			continue;
 		}
 
+		if (strcmp(name, "[vsyscall]") == 0)
+			continue;
+
 		// TODO check if these can be relocated
 		if (strcmp(name, "[vvar]") == 0 || strcmp(name, "[vvar_vclock]") == 0 ||
 		    strcmp(name, "[vdso]") == 0) {
-			add_guards(client, start, stop - start);
+			if (add_guards(client, start, stop - start) < 0) {
+				fclose(f);
+				return false;
+			}
 			continue;
 		}
 
 		// TODO maybe switching stacks is too fragile
 		if (strcmp(name, "[stack]") == 0) {
-			process_stack(client, start, stop - start);
+			if (process_stack(client, start, stop - start) ==
+			    (unsigned long)-1) {
+				fclose(f);
+				return false;
+			}
 			continue;
 		}
 
@@ -1123,7 +1370,10 @@ static int check_pid_maps(struct client_info *client, pid_t pid, bool process) {
 		if (strcmp(name, CLIENT) == 0) {
 			// TODO no guard page is mapped at the end to
 			// allow for heap
-			add_guards(client, start, 0);
+			if (add_guards(client, start, 0) < 0) {
+				fclose(f);
+				return false;
+			}
 			continue;
 		}
 
@@ -1147,24 +1397,33 @@ static void process_client(int client_fd) {
 
 	client.fd = client_fd;
 
+	// Set a timeout for client replies: a stuck client must not
+	// stall the server
+	struct timeval tv = { .tv_sec = 5 };
+	r = setsockopt(client_fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+	if (r < 0)
+		perror("setsockopt");
+
 	get_cred(client_fd, sizeof(client.creds), &client.creds);
 
 	sd_pid_get_unit(client.creds.pid, &client.unit);
 
-	r = getpidcon_raw(client.creds.pid, &client.pidcon);
-	if (r < 0)
-		goto finish;
+	// SELinux context checks, if SELinux is enabled
+	if (selinux_enabled) {
+		r = getpidcon_raw(client.creds.pid, &client.pidcon);
+		if (r < 0)
+			goto finish;
 
-	r = getpeercon_raw(client_fd, &client.peercon);
-	if (r < 0)
-		goto finish;
+		r = getpeercon_raw(client_fd, &client.peercon);
+		if (r < 0)
+			goto finish;
+	}
 
 	DPRINTF("PID %u UID %u GID %u unit %s pidcon %s peercon %s\n",
 		client.creds.pid, client.creds.uid, client.creds.gid,
 		client.unit, client.pidcon, client.peercon);
 
-	r = check_pid_exe(&client, client.creds.pid);
-	if (!r)
+	if (!check_pid_exe(&client, client.creds.pid))
 		goto finish;
 
 	// First pass: process segments
@@ -1182,14 +1441,19 @@ static void process_client(int client_fd) {
 
 finish:
 	free(client.unit);
-	freecon(client.pidcon);
-	freecon(client.peercon);
+	if (client.pidcon)
+		freecon(client.pidcon);
+	if (client.peercon)
+		freecon(client.peercon);
 
 	close(client_fd);
 }
 
 int main(void) {
 	int r;
+
+	// SELinux context checks are only done if SELinux is enabled
+	selinux_enabled = is_selinux_enabled() > 0;
 
 	/*
 	   Get number of virtual address bits with CPUID

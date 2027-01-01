@@ -21,13 +21,13 @@ are ignored; a line with an unrecognized command ends the profile.
 - `E ID PATH`: load `PATH` as the executable and call its entry
   point. This must be the last load command.
 - `L ID PATH`: load `PATH` as a shared library.
+- `W ID`: explicitly make all writable file backed segments of the
+  file with index `ID` read only after loading. Without this
+  directive, only pages covered by `PT_GNU_RELRO` are read-only;
+  other writable pages remain writable.
 
 `ID` is a decimal file index in range 0...255 and `PATH` is an
 absolute path to a world readable regular file or a symlink.
-
-Protocol version 2, in development, adds a `W ID` directive to make
-the writable segments of a loaded file read only after the
-relocations, similar to RELRO.
 
 ## Generating profiles
 
@@ -40,4 +40,5 @@ python3 generator.py ./builddir/test_1 > myunit.profile
 
 The generator is intended to be run when the programs or libraries
 are installed or updated, for example from a systemd generator or a
-package installation hook.
+package installation hook. RELRO classification is read from each
+ELF file's `PT_GNU_RELRO` program header.

@@ -7,6 +7,11 @@
 #include <unistd.h>
 
 /*
+  Data segment with a relocation, for testing RELRO classification.
+*/
+const char *const lib_data = "Hello World from ld-so-daemon!\n";
+
+/*
   Local system call implementations
 */
 

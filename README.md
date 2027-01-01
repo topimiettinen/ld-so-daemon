@@ -15,16 +15,19 @@ This should be useful for hardening systemd services or it could be integrated i
 
 The server listens to a UNIX socket.
 It is used to pass file descriptors to the client and send the client commands to:
-- `mmap()` or `munmap()` memory areas
+- `mmap()`, `munmap()` or `mprotect()` memory areas
 - switch stack pointer to a new memory area
 - call a function at an address
 - `exit()`
 - `close()` received file descriptors
 - install system call filters with `seccomp()`
+- set the thread pointer with `arch_prctl(ARCH_SET_FS)`
 
 Using these primitives, dynamic loading can be achieved.
 
-Client is extremely simple and just executes the commands, it doesn't even send anything to the server.
+Client is extremely simple and just executes the commands, it doesn't send anything else to the server.
+The client acknowledges every command with a status reply, so that the server can detect errors, for example if a memory mapping is rejected by the kernel.
+The replies are used only for error detection, never for security decisions.
 
 The server could also perform checks on the client, such as:
 - verify process memory map (partially done)
@@ -32,6 +35,7 @@ The server could also perform checks on the client, such as:
 - check SELinux domain and whether the domain is allowed to access the files, since the server is doing the operations on behalf of the client  (partially done)
 
 The above items are used to select the profile for the client.
+On systems where SELinux is not enabled, the SELinux checks are skipped.
 
 Features include:
 - server randomizes the address space
@@ -39,6 +43,7 @@ Features include:
   of the client (mostly done, TBD for relocating heap, stack etc.)
 - guard pages are installed around DSOs with mmap(..., PROT_NONE, ...)
 - system calls are allowed only from known executable segments
+- pages covered by `PT_GNU_RELRO` are mapped read-only directly after server-side relocation, while other writable pages remain writable (profile `W` can override this)
 
 Future features should include:
 - make GOT and PLT read-only for the client when possible

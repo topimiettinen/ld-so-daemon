@@ -15,8 +15,8 @@ file_id = 0
 #  Tag        Type                         Name/Value
 # 0x0000000000000001 (NEEDED)             Shared library: [libtest_1_lib.so]
 # 0x000000000000001d (RUNPATH)            Library runpath: [$ORIGIN/]
-dso_re = re.compile(r"^\s*0x[0-9a-f]+\s*\(\S*\)\s+Shared library: \[(.*)\]$")
-runpath_re = re.compile(r"^\s*0x[0-9a-f]+\s*\(\S*\)\s+Library runpath: \[(.*)\]$")
+dso_re = re.compile(r"^\s*0x[0-9a-f]+\s+\(\S*\)\s+Shared library: \[(.*)\]$")
+runpath_re = re.compile(r"^\s*0x[0-9a-f]+\s+\(\S*\)\s+Library runpath: \[(.*)\]$")
 
 runpaths = []
 ld_library_path = os.getenv('LD_LIBRARY_PATH')
@@ -50,6 +50,7 @@ for lib in libs:
         if os.access(path, os.R_OK):
             # load Library
             print("L", file_id, path)
+            file_id += 1
             break
 
 # load Executable
