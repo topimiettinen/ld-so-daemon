@@ -4,8 +4,18 @@ on:
   push:
     branches:
       - master
+    paths:
+      - 'meson.build'
+      - '.github/workflows/**'
+      - 'sonar-project.properties'
+      - '**.c'
   pull_request:
-      types: [opened, synchronize, reopened]
+    types: [opened, synchronize, reopened]
+    paths:
+      - 'meson.build'
+      - '.github/workflows/**'
+      - 'sonar-project.properties'
+      - '**.c'
   # Keep the SonarCloud token active during dormant periods: it's removed
   # after 60 days without analysis.
   schedule:
