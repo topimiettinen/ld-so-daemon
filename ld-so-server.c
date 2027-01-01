@@ -29,7 +29,7 @@
 
 #define MAX_EVENTS 10
 #define MAX_FILES 256
-#define STD_MAPS 4 // vvar + vdso + stack + heap
+#define STD_MAPS 5 // vvar + vvar_vclock + vdso + stack + heap
 #define MAX_MAPS (MAX_FILES + STD_MAPS)
 
 //#define DEBUG 1
@@ -1034,8 +1034,8 @@ static int check_pid_exe(struct client_info *client, pid_t pid) {
 
   [stack] segments are relocated (TBD, could be too fragile)
 
-  [vvar] and [vdso] segments are not touched (TBD, check if they are
-  relocatable)
+  [vvar], [vvar_vclock] and [vdso] segments are not touched (TBD, check if
+  they are relocatable)
 
   Other segments must point to our client executable.
 
@@ -1107,7 +1107,8 @@ static int check_pid_maps(struct client_info *client, pid_t pid, bool process) {
 		}
 
 		// TODO check if these can be relocated
-		if (strcmp(name, "[vvar]") == 0 || strcmp(name, "[vdso]") == 0) {
+		if (strcmp(name, "[vvar]") == 0 || strcmp(name, "[vvar_vclock]") == 0 ||
+		    strcmp(name, "[vdso]") == 0) {
 			add_guards(client, start, stop - start);
 			continue;
 		}
