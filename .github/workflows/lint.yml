@@ -39,7 +39,7 @@ jobs:
     - name: actionlint
       uses: raven-actions/actionlint@b2c081142d48083ced1b35912160cab58b91b816 # v2.3.0
     - name: zizmor
-      uses: zizmorcore/zizmor-action@45d7276c9ca790aabd705e31ca99c6185c3e76dd # v0.8.1
+      uses: zizmorcore/zizmor-action@1b4550e929643b8b26a62303c6bd64814271a4f1 # v0.9.2
       with:
         # Pinned so new zizmor audits arrive as a deliberate bump.
         version: 1.30.1
