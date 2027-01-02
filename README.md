@@ -46,6 +46,12 @@ Features include:
 - pages covered by `PT_GNU_RELRO` are mapped read-only directly after server-side relocation, while other writable pages remain writable (profile `W` can override this)
 - versioned symbols are resolved by matching both symbol name and version
   (`.gnu.version_d`, `.gnu.version_r` and `.gnu.version` sections)
+- copy relocations include executable-first symbol interposition;
+  fixed-address `ET_EXEC` files are mapped at their linked addresses
+- initial-exec and global-dynamic TLS are supported with a server-built
+  static TLS block, thread pointer and dynamic thread vector
+- `DT_INIT` and `DT_INIT_ARRAY` constructors run after relocation and
+  TLS setup, with library constructors called before the executable's
 
 Future features should include:
 - make GOT and PLT read-only for the client when possible
