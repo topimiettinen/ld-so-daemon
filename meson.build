@@ -55,6 +55,28 @@ if get_option('b_coverage') != true and get_option('b_sanitize') == 'none'
     pie: true,
   )
 
+  reloc_lib = shared_library('reloc_lib',
+    'reloc_lib.c',
+    c_args: ['-nostdlib', '-nostartfiles', '-shared', '-fPIC',
+             '-fno-stack-protector', '-fno-asynchronous-unwind-tables',
+             '-fno-unwind-tables'],
+    link_args: ['-nostdlib', '-nostartfiles', '-shared', '-fPIC',
+                '-Wl,-init,lib_legacy_init'],
+    override_options: ['b_lundef=false'],
+  )
+
+  reloc_test = executable('reloc_test',
+    'reloc_main.c',
+    link_with: reloc_lib,
+    c_args: ['-nostdlib', '-nostartfiles', '-fno-PIC',
+             '-fno-stack-protector', '-fno-asynchronous-unwind-tables',
+             '-fno-unwind-tables'],
+    link_args: ['-nostdlib', '-nostartfiles', '-no-pie',
+                '-Wl,-init,main_legacy_init'],
+    pie: false,
+    build_rpath: '$ORIGIN/',
+  )
+
   gen = meson.source_root() / 'generator.py'
   test_profile = 'TEST'
   mytarget = custom_target('targetname',
@@ -63,6 +85,15 @@ if get_option('b_coverage') != true and get_option('b_sanitize') == 'none'
     build_by_default: true,
     capture: true,
     command: [gen, '@0@/test_1'.format(meson.build_root())]
+    )
+
+  reloc_profile = 'RELOC_TEST'
+  reloc_target = custom_target('reloc-profile',
+    output: reloc_profile,
+    input: reloc_test,
+    build_by_default: true,
+    capture: true,
+    command: [gen, '@0@/reloc_test'.format(meson.build_root())]
     )
 endif
 
@@ -76,6 +107,16 @@ test_2 = executable('test_2',
   ]
 )
 
+test_3 = executable('test_3',
+  'ld-so-server.c',
+  dependencies: [libsystemd, libselinux],
+  c_args: [
+    '-DPROFILE_DIR="."',
+    '-DFORCE_UNIT="@0@/RELOC_TEST"'.format(meson.build_root()),
+    '-DFORCE_CLIENT="@0@"'.format(meson.build_root() / client_exe)
+  ]
+)
+
 
 if get_option('b_coverage') != true and get_option('b_sanitize') == 'none'
   test('demo', find_program('python3'),
@@ -83,5 +124,15 @@ if get_option('b_coverage') != true and get_option('b_sanitize') == 'none'
            test_2.full_path(),
            meson.build_root() / client_exe],
     depends: [mytarget],
+    is_parallel: false,
+  )
+
+  test('relocations-tls-init', find_program('python3'),
+    args: [meson.source_root() / 'test_demo.py',
+           test_3.full_path(),
+           meson.build_root() / client_exe,
+           'reloc'],
+    depends: [reloc_target],
+    is_parallel: false,
   )
 endif

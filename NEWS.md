@@ -18,6 +18,8 @@ simple freestanding client and a more complex server.
   (`.gnu.version_d`) and references with version requirements
   (`.gnu.version_r`) are resolved by matching both symbol name and
   version
+- copy relocations, initial-exec and global-dynamic TLS, and
+  `DT_INIT`/`DT_INIT_ARRAY` constructors are supported
 - systemd service name and SELinux contexts are used to select the
   profile
 - CI builds with gcc and clang, runs the end-to-end demo test,

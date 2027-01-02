@@ -49,10 +49,23 @@ detection, never for security decisions. The server sets a receive
 timeout on the socket so that a stuck client cannot stall it.
 
 Using these primitives the server loads and relocates the client's
-executable and libraries: the server maps the file segments into its
-own address space, applies the relocations, stages the modified
-writable data in `memfd`s and classifies pages using `PT_GNU_RELRO`.
-It then commands the client to map everything at randomized
-addresses, with RELRO pages read-only from the start and other
-writable pages left writable. Guard pages are added around the DSOs
-before the program entry point is called.
+executable and libraries. It first plans all files so that global
+symbol lookup, copy relocations and the static TLS layout can be
+resolved across file boundaries. The server maps the file segments
+into its own address space, applies the relocations, stages the
+modified writable data and BSS in `memfd`s and classifies pages using
+`PT_GNU_RELRO`.
+
+It then commands the client to map everything, with RELRO pages
+read-only from the start and other writable pages left writable.
+`ET_DYN` files receive randomized addresses; fixed-address `ET_EXEC`
+files are mapped at their linked addresses. Guard pages are added
+around the mappings. When TLS is present, the server also installs a
+static TLS block, a dynamic thread vector and the thread pointer with
+the `A` command. Global-dynamic code uses the loaded runtime's
+`__tls_get_addr` implementation with this vector.
+
+After all mappings and TLS are ready, the server installs the seccomp
+filter and calls `DT_INIT` and `DT_INIT_ARRAY` constructors, starting
+with libraries and finishing with the executable. The program entry
+point is called last.

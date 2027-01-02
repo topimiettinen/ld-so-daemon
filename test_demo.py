@@ -13,6 +13,7 @@ TIMEOUT = 60
 def main():
     """Run the end-to-end demo test."""
     server_path, client_path = sys.argv[1], sys.argv[2]
+    reloc_test = len(sys.argv) > 3 and sys.argv[3] == 'reloc'
 
     with subprocess.Popen([server_path]) as server:
         try:
@@ -37,19 +38,22 @@ def main():
                 # The server may not have started listening yet
                 time.sleep(0.2)
 
-            if output is None or b'Hello World from ld-so-daemon!' not in output:
+            expected = (b'copy relocations, TLS and constructors worked!'
+                        if reloc_test else b'Hello World from ld-so-daemon!')
+            if output is None or expected not in output:
                 sys.exit('Client did not produce the expected output')
 
-            if b'[v2] Versioned symbol call worked!' not in output:
-                sys.exit('Versioned symbol call did not produce expected output')
-
             text = output.decode('utf-8', 'replace')
-            relocated_maps = [line for line in text.splitlines()
-                              if '/memfd:ld-so-server relocations' in line]
-            if not any(' r--p ' in line for line in relocated_maps):
-                sys.exit('No read-only RELRO mapping found')
-            if not any(' rw-p ' in line for line in relocated_maps):
-                sys.exit('No runtime writable mapping found')
+            if not reloc_test:
+                if b'[v2] Versioned symbol call worked!' not in output:
+                    sys.exit('Versioned symbol call did not produce expected output')
+
+                relocated_maps = [line for line in text.splitlines()
+                                  if '/memfd:ld-so-server relocations' in line]
+                if not any(' r--p ' in line for line in relocated_maps):
+                    sys.exit('No read-only RELRO mapping found')
+                if not any(' rw-p ' in line for line in relocated_maps):
+                    sys.exit('No runtime writable mapping found')
 
             print(text)
         finally:
