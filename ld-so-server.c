@@ -6,7 +6,6 @@
 
 #include <assert.h>
 #include <errno.h>
-#include <cpuid.h>
 #include <elf.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -197,6 +196,28 @@ static void get_random(void *data, size_t bytes) {
 		if (r == bytes)
 			return;
 	}
+}
+
+static int probe_user_va_space_bits(int max_bits) {
+	for (int bits = max_bits; bits >= 33; bits--) {
+		void *addr = (void *)((1UL << bits) - 2 * PAGE_SIZE);
+		void *ret = mmap(addr, PAGE_SIZE, PROT_NONE,
+				 MAP_ANONYMOUS | MAP_PRIVATE |
+				 MAP_FIXED_NOREPLACE,
+				 -1, 0);
+		if (ret == MAP_FAILED)
+			continue;
+
+		int r = munmap(ret, PAGE_SIZE);
+		if (r < 0) {
+			perror("munmap");
+			abort();
+		}
+
+		return bits;
+	}
+
+	return 35;
 }
 
 // Find a random free address range
@@ -1594,20 +1615,11 @@ int main(void) {
 	selinux_enabled = is_selinux_enabled() > 0;
 
 	/*
-	   Get number of virtual address bits with CPUID
-	   instruction. There are lots of different values from 36 to
-	   57 (https://en.wikipedia.org/wiki/X86).
-	 */
-	unsigned int eax, unused;
-	r = __get_cpuid(0x80000008, &eax, &unused, &unused, &unused);
-
-	/*
 	  Calculate a mask for requesting random addresses so that the
-	  kernel should accept them.
+	  kernel should accept them. The usable virtual address space
+	  depends on the kernel paging mode, so probe it with mmap().
 	*/
-	user_va_space_bits = 36;
-	if (r == 1)
-		user_va_space_bits = ((eax >> 8) & 0xff) - 1;
+	user_va_space_bits = probe_user_va_space_bits(56);
 	random_address_mask = ((1UL << user_va_space_bits) - 1) &
 		PAGE_MASK;
 
