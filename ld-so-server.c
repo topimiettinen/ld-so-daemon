@@ -111,6 +111,12 @@ struct version_need {
 };
 
 struct loaded_file;
+struct deferred_relocation;
+
+struct deferred_relocation_list {
+	struct deferred_relocation *head;
+	struct deferred_relocation *tail;
+};
 
 struct tls_module {
 	unsigned int id;
@@ -154,6 +160,7 @@ struct loaded_file {
 	unsigned long init;
 	unsigned long init_array;
 	unsigned long init_array_size;
+	struct deferred_relocation_list deferred_relocations;
 	struct loaded_file *next;
 };
 
@@ -173,6 +180,7 @@ struct client_info {
 	struct loaded_file *executable;
 	unsigned long tls_size;
 	unsigned int tls_count;
+	size_t n_deferred_relocations;
 };
 
 static unsigned long random_address_mask;
@@ -654,6 +662,14 @@ struct symbol_match {
 	const Elf64_Sym *symbol;
 };
 
+struct deferred_relocation {
+	unsigned long offset;
+	unsigned long addend;
+	unsigned int type;
+	struct symbol_match match;
+	struct deferred_relocation *next;
+};
+
 static bool symbol_is_hidden(const Elf64_Sym *symbol) {
 	unsigned char visibility = ELF64_ST_VISIBILITY(symbol->st_other);
 
@@ -725,10 +741,39 @@ static bool resolve_symbol(struct client_info *client,
 	return false;
 }
 
+static bool valid_symbol_match(const struct symbol_match *match) {
+	return match->symtab && match->symtab->file && match->symbol;
+}
+
 static unsigned long get_symbol_address(const struct symbol_match *match) {
-	if (!match->symtab)
+	if (!valid_symbol_match(match))
 		return 0;
 	return match->symtab->their_base + match->symbol->st_value;
+}
+
+static int defer_relocation(struct client_info *client,
+			    struct loaded_file *file,
+			    const Elf64_Rela *rela, unsigned int type,
+			    const struct symbol_match *match) {
+	struct deferred_relocation *new;
+
+	if (client->n_deferred_relocations == SIZE_MAX)
+		return -EOVERFLOW;
+	new = calloc(1, sizeof(*new));
+	if (!new)
+		return -ENOMEM;
+	new->offset = rela->r_offset;
+	new->addend = rela->r_addend;
+	new->type = type;
+	if (match)
+		new->match = *match;
+	if (file->deferred_relocations.tail)
+		file->deferred_relocations.tail->next = new;
+	else
+		file->deferred_relocations.head = new;
+	file->deferred_relocations.tail = new;
+	client->n_deferred_relocations++;
+	return 0;
 }
 
 static unsigned long find_got_offset(const struct loaded_file *file,
@@ -752,6 +797,12 @@ static unsigned long find_got_offset(const struct loaded_file *file,
 		}
 	}
 	return ULONG_MAX;
+}
+
+static bool is_tls_module_relocation(unsigned int type) {
+	return type == R_X86_64_DTPMOD64 || type == R_X86_64_DTPOFF64 ||
+		type == R_X86_64_DTPOFF32 || type == R_X86_64_TPOFF64 ||
+		type == R_X86_64_TPOFF32;
 }
 
 // RELocate with Addend type
@@ -779,27 +830,53 @@ static int process_rela(struct client_info *client, struct loaded_file *file,
 
 		if ((type == R_X86_64_COPY) != copy_pass)
 			continue;
-		if (type == R_X86_64_NONE || type == R_X86_64_RELATIVE)
-			goto write_relative;
+		if (type == R_X86_64_NONE)
+			continue;
+		if (type == R_X86_64_RELATIVE) {
+			*ptr = file->their_base + addend;
+			continue;
+		}
+		if (type == R_X86_64_IRELATIVE) {
+			int r = defer_relocation(client, file, elf_rela, type, NULL);
+			if (r < 0)
+				return r;
+			continue;
+		}
 		if (symbol_index > UINT_MAX)
 			return -EOVERFLOW;
 		if (!file->symtab || symbol_index >= file->symtab->n_symbols)
 			return -EINVAL;
-		if (!resolve_symbol(client, file, (unsigned int)symbol_index,
-				    type == R_X86_64_COPY ? file : NULL, &match)) {
+		if (symbol_index == 0 && is_tls_module_relocation(type)) {
+			match.symtab = file->symtab;
+			match.symbol = &file->symtab->symtab[0];
+		} else if (!resolve_symbol(client, file, (unsigned int)symbol_index,
+					   type == R_X86_64_COPY ? file : NULL,
+					   &match)) {
 			const Elf64_Sym *symbol =
 				&file->symtab->symtab[symbol_index];
 			if (ELF64_ST_BIND(symbol->st_info) == STB_WEAK &&
-			    type != R_X86_64_COPY && type != R_X86_64_DTPMOD64 &&
-			    type != R_X86_64_DTPOFF64 &&
-			    type != R_X86_64_DTPOFF32 &&
-			    type != R_X86_64_TPOFF64 && type != R_X86_64_TPOFF32) {
+			    type != R_X86_64_COPY &&
+			    !is_tls_module_relocation(type)) {
 				memset(&match, 0, sizeof(match));
 			} else {
-				fprintf(stderr, "Unresolved symbol index %lx\n",
-					symbol_index);
+				fprintf(stderr,
+					"Unresolved symbol index %lx for relocation type %x "
+					"in file %d\n",
+					symbol_index, type, file->file_id);
 				return -ENOENT;
 			}
+		}
+		if (match.symbol && (!match.symtab || !match.symtab->file))
+			return -EINVAL;
+		if (is_tls_module_relocation(type) &&
+		    (!match.symtab || !match.symtab->file || !match.symbol))
+			return -EINVAL;
+		if (match.symbol &&
+		    ELF64_ST_TYPE(match.symbol->st_info) == STT_GNU_IFUNC) {
+			int r = defer_relocation(client, file, elf_rela, type, &match);
+			if (r < 0)
+				return r;
+			continue;
 		}
 		value = get_symbol_address(&match);
 
@@ -807,12 +884,16 @@ static int process_rela(struct client_info *client, struct loaded_file *file,
 		case R_X86_64_COPY: {
 			const Elf64_Sym *destination =
 				&file->symtab->symtab[symbol_index];
-			size_t size = destination->st_size ?
+			const void *source;
+			size_t size;
+
+			if (!valid_symbol_match(&match))
+				return -EINVAL;
+			size = destination->st_size ?
 				destination->st_size :
 				match.symbol->st_size;
-			const void *source =
-				(void *)((unsigned long)match.symtab->file->our_base +
-					 match.symbol->st_value);
+			source = (void *)((unsigned long)match.symtab->file->our_base +
+					  match.symbol->st_value);
 			if (size == 0)
 				return -EINVAL;
 			memcpy(ptr, source, size);
@@ -874,11 +955,6 @@ static int process_rela(struct client_info *client, struct loaded_file *file,
 			fprintf(stderr, "Unhandled relocation type %x\n", type);
 			return -ENOTSUP;
 		}
-		continue;
-
-	write_relative:
-		if (type == R_X86_64_RELATIVE)
-			*ptr = file->their_base + addend;
 	}
 	return 0;
 }
@@ -1227,6 +1303,7 @@ static void register_symtab(struct client_info *client,
 static void free_loaded_file(struct loaded_file *file) {
 	struct mmap_list *l = file->mmaps;
 	struct symtab_list *symtab = file->symtab;
+	struct deferred_relocation *deferred = file->deferred_relocations.head;
 
 	while (l) {
 		struct mmap_list *next = l->next;
@@ -1234,6 +1311,11 @@ static void free_loaded_file(struct loaded_file *file) {
 			close(l->our_fd);
 		free(l);
 		l = next;
+	}
+	while (deferred) {
+		struct deferred_relocation *next = deferred->next;
+		free(deferred);
+		deferred = next;
 	}
 	if (file->our_base && file->our_base != MAP_FAILED && file->max_addr)
 		munmap(file->our_base, file->max_addr);
@@ -1272,6 +1354,7 @@ static void free_client_files(struct client_info *client) {
 	client->files_tail = NULL;
 	client->executable = NULL;
 	client->symtabs = NULL;
+	client->n_deferred_relocations = 0;
 }
 
 static struct loaded_file *plan_loaded_file(struct client_info *client,
@@ -1530,6 +1613,12 @@ static int relocate_files(struct client_info *client) {
 					return r;
 			}
 		}
+	}
+	if (client->n_deferred_relocations) {
+		fprintf(stderr,
+			"Deferred %zu IFUNC relocations require client-side resolution\n",
+			client->n_deferred_relocations);
+		return -ENOTSUP;
 	}
 	return 0;
 }
