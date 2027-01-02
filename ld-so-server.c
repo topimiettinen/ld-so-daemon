@@ -15,6 +15,7 @@
 #include <selinux/selinux.h>
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -75,7 +76,8 @@
 #endif
 
 struct mapping {
-	unsigned long start, stop;
+	unsigned long start;
+	unsigned long stop;
 };
 
 struct mapping_range {
@@ -87,8 +89,10 @@ struct mapping_range {
 struct mmap_list {
 	struct mmap_args mmap;
 	int our_fd;
+	bool our_fd_private;
 	void *our_mmap;
 	int file_id;
+	bool bss;
 	struct mapping_range ranges[MAX_MAPPING_RANGES];
 	size_t n_ranges;
 	struct mmap_list *next;
@@ -107,6 +111,17 @@ struct version_need {
 	struct version_need *next;
 };
 
+struct loaded_file;
+
+struct tls_module {
+	unsigned int id;
+	long offset;
+	unsigned long vaddr;
+	unsigned long file_size;
+	unsigned long memory_size;
+	unsigned long align;
+};
+
 struct symtab_list {
 	const Elf64_Sym *symtab;
 	const char *strtab;
@@ -117,19 +132,48 @@ struct symtab_list {
 	unsigned long their_base;
 	void *image;
 	unsigned long image_size;
+	struct loaded_file *file;
 	struct symtab_list *next;
+};
+
+struct loaded_file {
+	int file_id;
+	int fd;
+	bool call;
+	void *image;
+	size_t image_size;
+	const Elf64_Ehdr *elf_header;
+	unsigned long their_base;
+	unsigned long max_addr;
+	void *our_base;
+	unsigned long relro_start;
+	unsigned long relro_end;
+	struct mmap_list *mmaps;
+	struct symtab_list *symtab;
+	struct tls_module tls;
+	bool has_tls;
+	unsigned long init;
+	unsigned long init_array;
+	unsigned long init_array_size;
+	struct loaded_file *next;
 };
 
 struct client_info {
 	int fd;
 	struct ucred creds;
 	char *unit;
-	char *pidcon, *peercon;
+	char *pidcon;
+	char *peercon;
 	struct mapping maps[MAX_MAPS];
 	struct mapping exec_maps[MAX_MAPS];
-	int n_maps, n_exec_maps;
-	struct mmap_list *mmaps;
+	int n_maps;
+	int n_exec_maps;
 	struct symtab_list *symtabs;
+	struct loaded_file *files;
+	struct loaded_file *files_tail;
+	struct loaded_file *executable;
+	unsigned long tls_size;
+	unsigned int tls_count;
 };
 
 static unsigned long random_address_mask;
@@ -200,28 +244,27 @@ static void get_random(void *data, size_t bytes) {
 }
 
 // Find a random free address range
-static unsigned long get_free_address(const struct client_info *client, size_t size) {
+static unsigned long get_free_address(const struct client_info *client,
+				      size_t size) {
 	for (;;) {
 		unsigned long addr;
-retry:
+	retry:
 		get_random(&addr, getrandom_bytes);
 
 		addr <<= PAGE_BITS;
 		addr &= random_address_mask;
 
-		DPRINTF_RND_ADDR("checking %lx + %zx < %lx\n",
-				 addr, size, random_address_mask);
+		DPRINTF_RND_ADDR("checking %lx + %zx < %lx\n", addr, size,
+				 random_address_mask);
 		if (addr + size >= random_address_mask)
 			goto retry;
 
-		for (unsigned int i = 0; i < client->n_maps; i++) {
+		for (int i = 0; i < client->n_maps; i++) {
 			DPRINTF_RND_ADDR("checking %lx < %lx + %zx < %lx\n",
 					 client->maps[i].start, addr, size,
 					 client->maps[i].stop);
-			if ((addr >= client->maps[i].start &&
-			     addr <= client->maps[i].stop) ||
-			    (addr + size >= client->maps[i].start &&
-			     addr + size <= client->maps[i].stop))
+			if (addr < client->maps[i].stop &&
+			    addr + size > client->maps[i].start)
 				goto retry;
 		}
 		DPRINTF_RND_ADDR("found %lx\n", addr);
@@ -316,6 +359,14 @@ static int send_call(struct client_info *client, unsigned long address) {
 	return send_command(client, &p, -1);
 }
 
+// Set the thread pointer
+static int send_set_fs(struct client_info *client, unsigned long address) {
+	struct packet p;
+	init_packet(&p, LD_SO_CMD_SET_FS);
+	p.payload.longval = address;
+	return send_command(client, &p, -1);
+}
+
 // Send cLose command
 static int send_close(struct client_info *client, int fd) {
 	struct packet p;
@@ -389,20 +440,20 @@ static int send_switch_stack(struct client_info *client, void *dst, void *src,
   pages covered by PT_GNU_RELRO are read-only.
 */
 static int protect_writable_segments(struct client_info *client,
-				     unsigned long their_base, int file_id) {
+				     const struct loaded_file *file) {
 	int ret = 0;
 
-	for (struct mmap_list *l = client->mmaps; l; l = l->next) {
+	for (const struct mmap_list *l = file->mmaps; l; l = l->next) {
 		// Only file backed segments, not BSS
-		if (l->file_id != file_id || l->mmap.fd == -1 ||
-		    !(l->mmap.prot & PROT_WRITE))
+		if (l->bss || l->mmap.fd == -1 || !(l->mmap.prot & PROT_WRITE))
 			continue;
 
-		void *addr = (void *)(their_base + (unsigned long)l->mmap.addr);
+		void *addr = (void *)(file->their_base +
+				      (unsigned long)l->mmap.addr);
 		int prot = l->mmap.prot & ~PROT_WRITE;
 		int r = send_mprotect(client, addr, l->mmap.length, prot);
 		if (r < 0) {
-			fprintf(stderr, "mprotect %p: %s\n", addr,
+			fprintf(stderr, "mprotect file %d: %s\n", file->file_id,
 				strerror(-r));
 			ret = r;
 		}
@@ -577,96 +628,238 @@ static bool version_matches(const struct symtab_list *def_symtab,
 	return strcmp(def_version, required_version) == 0;
 }
 
-static unsigned long get_global_symbol_value_versioned(const struct client_info *client,
-						       const char *name,
-						       const char *version) {
+struct symbol_match {
+	struct symtab_list *symtab;
+	const Elf64_Sym *symbol;
+};
+
+static bool symbol_is_hidden(const Elf64_Sym *symbol) {
+	unsigned char visibility = ELF64_ST_VISIBILITY(symbol->st_other);
+
+	return ELF64_ST_BIND(symbol->st_info) == STB_LOCAL ||
+		visibility == STV_INTERNAL || visibility == STV_HIDDEN;
+}
+
+static bool symbol_is_local(const Elf64_Sym *symbol) {
+	return symbol_is_hidden(symbol) ||
+		ELF64_ST_VISIBILITY(symbol->st_other) == STV_PROTECTED;
+}
+
+static bool find_global_symbol(struct client_info *client, const char *name,
+			       const char *version,
+			       const struct loaded_file *skip,
+			       struct symbol_match *match) {
 	for (struct symtab_list *p = client->symtabs; p; p = p->next) {
+		if (p->file == skip)
+			continue;
 		for (unsigned int i = 0; i < p->n_symbols; i++) {
 			const Elf64_Sym *symbol = &p->symtab[i];
-			if (symbol->st_shndx == SHN_UNDEF)
+			if (symbol->st_shndx == SHN_UNDEF || symbol_is_hidden(symbol) ||
+			    strcmp(&p->strtab[symbol->st_name], name) != 0 ||
+			    !version_matches(p, i, version))
 				continue;
-			if (strcmp(&p->strtab[symbol->st_name], name) != 0)
-				continue;
-			if (!version_matches(p, i, version))
-				continue;
-			DPRINTF("Found versioned symbol %s version %s value %lx\n",
-				name, version ? version : "(none)",
+			match->symtab = p;
+			match->symbol = symbol;
+			DPRINTF("Found symbol %s version %s value %lx\n", name,
+				version ? version : "(none)",
 				p->their_base + symbol->st_value);
-			return p->their_base + symbol->st_value;
+			return true;
 		}
 	}
-	return 0;
+	return false;
 }
 
-static unsigned long get_global_symbol_value(const struct client_info *client, const char *name) {
-	return get_global_symbol_value_versioned(client, name, NULL);
-}
+static bool resolve_symbol(struct client_info *client,
+			   struct loaded_file *requesting_file,
+			   unsigned int index, const struct loaded_file *skip,
+			   struct symbol_match *match) {
+	struct symtab_list *requesting = requesting_file->symtab;
+	const Elf64_Sym *symbol;
+	const char *version = NULL;
 
-// Get value of ELF symbol
-static unsigned long get_symbol_value(const struct client_info *client,
-				      unsigned int index,
-				      unsigned long their_base) {
-	unsigned long ret = 0;
-	const struct symtab_list *symtab = client->symtabs;
-	const Elf64_Sym *symbol = &symtab->symtab[index];
-	const char *name = &symtab->strtab[symbol->st_name];
-	DPRINTF("Symbol %u name %s (%u) value %lx shndx %x\n", index,
-		name, symbol->st_name, symbol->st_value, symbol->st_shndx);
-	if (symbol->st_shndx == SHN_UNDEF) {
-		const char *version = get_required_version(symtab, index);
-		ret = get_global_symbol_value_versioned(client, name, version);
-	} else {
-		ret = their_base + symbol->st_value;
+	if (!requesting || index >= requesting->n_symbols)
+		return false;
+	symbol = &requesting->symtab[index];
+	if (requesting->versym) {
+		Elf64_Half ndx = requesting->versym[index] & 0x7fff;
+		if (symbol->st_shndx == SHN_UNDEF)
+			version = get_required_version(requesting, index);
+		else
+			version = get_version_name(requesting, ndx);
 	}
-	DPRINTF("Returning %lx\n", ret);
-	return ret;
+
+	if (!skip && symbol->st_shndx != SHN_UNDEF && symbol_is_local(symbol)) {
+		match->symtab = requesting;
+		match->symbol = symbol;
+		return true;
+	}
+	if (find_global_symbol(client, &requesting->strtab[symbol->st_name],
+			       version, skip, match))
+		return true;
+	if (!skip && symbol->st_shndx != SHN_UNDEF) {
+		match->symtab = requesting;
+		match->symbol = symbol;
+		return true;
+	}
+	return false;
+}
+
+static unsigned long get_symbol_address(const struct symbol_match *match) {
+	if (!match->symtab)
+		return 0;
+	return match->symtab->their_base + match->symbol->st_value;
+}
+
+static unsigned long find_got_offset(const struct loaded_file *file,
+				     unsigned int symbol, unsigned int type) {
+	const Elf64_Ehdr *elf_header = file->elf_header;
+
+	for (unsigned int i = 0; i < elf_header->e_shnum; i++) {
+		const Elf64_Shdr *section = (void *)((unsigned long)file->image +
+					       elf_header->e_shoff +
+					       elf_header->e_shentsize * i);
+		if (section->sh_type != SHT_RELA || section->sh_entsize == 0)
+			continue;
+		size_t count = section->sh_size / section->sh_entsize;
+		for (size_t j = 0; j < count; j++) {
+			const Elf64_Rela *rela = (void *)((unsigned long)file->image +
+						    section->sh_offset +
+						    section->sh_entsize * j);
+			if (ELF64_R_SYM(rela->r_info) == symbol &&
+			    ELF64_R_TYPE(rela->r_info) == type)
+				return rela->r_offset;
+		}
+	}
+	return ULONG_MAX;
 }
 
 // RELocate with Addend type
-static int process_rela(const struct client_info *client,
-			struct mmap_list *list,
-			const Elf64_Shdr *elf_section,
-			void *image, unsigned long their_base) {
-	int ret = -1;
-	unsigned int n_relocs = elf_section->sh_size /
-		elf_section->sh_entsize;
-	Elf64_Rela *elf_rela;
-	for (unsigned int i = 0; i < n_relocs; i++) {
-		elf_rela = (void *)((unsigned long)image +
-				    elf_section->sh_offset +
-				    elf_section->sh_entsize * i);
+static int process_rela(struct client_info *client, struct loaded_file *file,
+			const Elf64_Shdr *elf_section, bool copy_pass) {
+	size_t n_relocs;
+
+	if (elf_section->sh_entsize == 0)
+		return -EINVAL;
+	n_relocs = elf_section->sh_size / elf_section->sh_entsize;
+	for (size_t i = 0; i < n_relocs; i++) {
+		const Elf64_Rela *elf_rela = (void *)((unsigned long)file->image +
+						elf_section->sh_offset +
+						elf_section->sh_entsize * i);
 		unsigned long offset = elf_rela->r_offset;
-		unsigned int symbol = ELF64_R_SYM(elf_rela->r_info);
+		Elf64_Xword symbol_index = ELF64_R_SYM(elf_rela->r_info);
 		unsigned int type = ELF64_R_TYPE(elf_rela->r_info);
 		unsigned long addend = elf_rela->r_addend;
-		unsigned long *ptr = (void *)((unsigned long)image + offset);
-		DPRINTF("Got reloc off %lx sym %x type %x addend %lx their_base %lx\n",
-			offset, symbol, type, addend, their_base);
+		unsigned long *ptr = (void *)((unsigned long)file->our_base +
+					      offset);
+		struct symbol_match match = { 0 };
+		unsigned long value;
+		DPRINTF("Got reloc off %lx sym %lx type %x addend %lx base %lx\n",
+			offset, symbol_index, type, addend, file->their_base);
+
+		if ((type == R_X86_64_COPY) != copy_pass)
+			continue;
+		if (type == R_X86_64_NONE || type == R_X86_64_RELATIVE)
+			goto write_relative;
+		if (symbol_index > UINT_MAX)
+			return -EOVERFLOW;
+		if (!file->symtab || symbol_index >= file->symtab->n_symbols)
+			return -EINVAL;
+		if (!resolve_symbol(client, file, (unsigned int)symbol_index,
+				    type == R_X86_64_COPY ? file : NULL, &match)) {
+			const Elf64_Sym *symbol =
+				&file->symtab->symtab[symbol_index];
+			if (ELF64_ST_BIND(symbol->st_info) == STB_WEAK &&
+			    type != R_X86_64_COPY && type != R_X86_64_DTPMOD64 &&
+			    type != R_X86_64_DTPOFF64 &&
+			    type != R_X86_64_DTPOFF32 &&
+			    type != R_X86_64_TPOFF64 && type != R_X86_64_TPOFF32) {
+				memset(&match, 0, sizeof(match));
+			} else {
+				fprintf(stderr, "Unresolved symbol index %lx\n",
+					symbol_index);
+				return -ENOENT;
+			}
+		}
+		value = get_symbol_address(&match);
 
 		switch (type) {
-		case R_X86_64_64: {
-			unsigned long value = get_symbol_value(client, symbol, their_base);
+		case R_X86_64_COPY: {
+			const Elf64_Sym *destination =
+				&file->symtab->symtab[symbol_index];
+			size_t size = destination->st_size ?
+				destination->st_size :
+				match.symbol->st_size;
+			const void *source =
+				(void *)((unsigned long)match.symtab->file->our_base +
+					 match.symbol->st_value);
+			if (size == 0)
+				return -EINVAL;
+			memcpy(ptr, source, size);
+			break;
+		}
+		case R_X86_64_64:
 			*ptr = value + addend;
 			break;
-		}
 		case R_X86_64_JUMP_SLOT:
-		case R_X86_64_GLOB_DAT: {
-			unsigned long value = get_symbol_value(client, symbol, their_base);
+		case R_X86_64_GLOB_DAT:
 			*ptr = value;
 			break;
-		}
-		case R_X86_64_RELATIVE:
-			*ptr = their_base + addend;
+		case R_X86_64_PC32:
+		case R_X86_64_PLT32:
+			*(uint32_t *)ptr = (uint32_t)(value + addend -
+				(file->their_base + offset));
 			break;
-		default:
-			fprintf(stderr, "Unhandled relocation type %x, aborting\n",
-				type);
-			abort();
+		case R_X86_64_DTPMOD64:
+			if (!match.symtab->file->has_tls)
+				return -EINVAL;
+			*ptr = match.symtab->file->tls.id;
+			break;
+		case R_X86_64_DTPOFF64:
+			if (!match.symtab->file->has_tls)
+				return -EINVAL;
+			*ptr = match.symbol->st_value + addend;
+			break;
+		case R_X86_64_DTPOFF32:
+			if (!match.symtab->file->has_tls)
+				return -EINVAL;
+			*(uint32_t *)ptr = (uint32_t)(match.symbol->st_value + addend);
+			break;
+		case R_X86_64_TPOFF64:
+			if (!match.symtab->file->has_tls)
+				return -EINVAL;
+			*ptr = match.symtab->file->tls.offset +
+				match.symbol->st_value + addend;
+			break;
+		case R_X86_64_TPOFF32:
+			if (!match.symtab->file->has_tls)
+				return -EINVAL;
+			*(uint32_t *)ptr = (uint32_t)(match.symtab->file->tls.offset +
+				match.symbol->st_value + addend);
+			break;
+		case R_X86_64_TLSGD:
+		case R_X86_64_GOTTPOFF: {
+			unsigned int got_type = type == R_X86_64_TLSGD ?
+				R_X86_64_DTPMOD64 :
+				R_X86_64_TPOFF64;
+			unsigned long got = find_got_offset(
+				file, (unsigned int)symbol_index, got_type);
+			if (got == ULONG_MAX)
+				return -ENOENT;
+			*(uint32_t *)ptr = (uint32_t)(file->their_base + got + addend -
+				(file->their_base + offset));
+			break;
 		}
-		ret = 0;
-	}
+		default:
+			fprintf(stderr, "Unhandled relocation type %x\n", type);
+			return -ENOTSUP;
+		}
+		continue;
 
-	return ret;
+	write_relative:
+		if (type == R_X86_64_RELATIVE)
+			*ptr = file->their_base + addend;
+	}
+	return 0;
 }
 
 // Create a writable memory region with memfd and copy initial data
@@ -678,21 +871,24 @@ static int copy_maps(struct mmap_list *p, void *base) {
 
 	int orig_fd = p->our_fd;
 
+	size_t map_length = PAGE_ALIGN_UP(p->mmap.length);
+
 	p->our_fd = memfd_create("ld-so-server relocations", MFD_CLOEXEC);
 	if (p->our_fd < 0) {
 		goto finish;
 	}
-	r = ftruncate(p->our_fd, p->mmap.length);
+	p->our_fd_private = true;
+	r = ftruncate(p->our_fd, map_length);
 	if (r < 0) {
 		perror("ftruncate");
 		goto finish;
 	}
 
 	base = (void *)((unsigned long)base + p->mmap.addr);
-	DPRINTF("mmapping memfd %p + %lx\n", base, p->mmap.length);
+	DPRINTF("mmapping memfd %p + %lx\n", base, map_length);
 
-	p->our_mmap = mmap(base, p->mmap.length, p->mmap.prot,
-			   p->mmap.flags, p->our_fd, 0);
+	p->our_mmap = mmap(base, map_length, p->mmap.prot, p->mmap.flags,
+			   p->our_fd, 0);
 	if (p->our_mmap == MAP_FAILED) {
 		perror("mmap");
 		goto finish;
@@ -830,456 +1026,836 @@ finish:
 	return ret;
 }
 
-// Process ELF relocations
-static unsigned long process_relocations(struct client_info *client, int file_id,
-					 int fd, size_t stat_length, bool call) {
-	int r;
-	unsigned long ret = -1;
-	void *image = mmap(NULL, stat_length, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0);
-	if (image == MAP_FAILED)
-		goto finish;
+static unsigned long align_up(unsigned long value, unsigned long align) {
+	return (value + align - 1) & ~(align - 1);
+}
 
-	// We should only get valid ELF executables here
-	Elf64_Ehdr *elf_header = image;
+static int reserve_range(struct client_info *client, unsigned long start,
+			 unsigned long stop, unsigned long exec_start,
+			 unsigned long exec_stop) {
+	unsigned long guard_start;
+	unsigned long guard_stop;
+
+	if (start < PAGE_SIZE || stop < start || stop > ULONG_MAX - PAGE_SIZE)
+		return -EINVAL;
+	guard_start = start - PAGE_SIZE;
+	guard_stop = stop + PAGE_SIZE;
+	for (int i = 0; i < client->n_maps; i++) {
+		if (guard_start < client->maps[i].stop &&
+		    guard_stop > client->maps[i].start)
+			return -EEXIST;
+	}
+	if (client->n_maps >= MAX_MAPS)
+		return -EOVERFLOW;
+	client->maps[client->n_maps].start = guard_start;
+	client->maps[client->n_maps].stop = guard_stop;
+	client->n_maps++;
+	if (exec_start) {
+		if (client->n_exec_maps >= MAX_MAPS)
+			return -EOVERFLOW;
+		client->exec_maps[client->n_exec_maps].start = exec_start;
+		client->exec_maps[client->n_exec_maps].stop = exec_stop;
+		client->n_exec_maps++;
+	}
+	return 0;
+}
+
+static int reserve_file_range(struct client_info *client,
+			      struct loaded_file *file) {
+	unsigned long low = ULONG_MAX;
+	unsigned long high = 0;
+	unsigned long exec_low = ULONG_MAX;
+	unsigned long exec_high = 0;
+
+	for (struct mmap_list *l = file->mmaps; l; l = l->next) {
+		unsigned long start = file->their_base +
+			(unsigned long)l->mmap.addr;
+		unsigned long stop = start + l->mmap.length;
+		if (start < low)
+			low = start;
+		if (stop > high)
+			high = stop;
+		if (l->mmap.prot & PROT_EXEC) {
+			if (start < exec_low)
+				exec_low = start;
+			if (stop > exec_high)
+				exec_high = stop;
+		}
+	}
+	if (low == ULONG_MAX)
+		return -EINVAL;
+	high = PAGE_ALIGN_UP(high);
+	if (exec_low == ULONG_MAX)
+		exec_low = 0;
+	return reserve_range(client, low, high, exec_low, exec_high);
+}
+
+static int parse_dynamic(struct loaded_file *file) {
+	const Elf64_Ehdr *elf_header = file->elf_header;
+
+	for (unsigned int i = 0; i < elf_header->e_phnum; i++) {
+		const Elf64_Phdr *segment = (void *)((unsigned long)file->image +
+					       elf_header->e_phoff +
+					       elf_header->e_phentsize * i);
+		if (segment->p_type != PT_DYNAMIC)
+			continue;
+		size_t count = segment->p_filesz / sizeof(Elf64_Dyn);
+		const Elf64_Dyn *dynamic = (void *)((unsigned long)file->image +
+					      segment->p_offset);
+		for (size_t j = 0; j < count; j++) {
+			switch (dynamic[j].d_tag) {
+			case DT_NULL:
+				return 0;
+			case DT_INIT:
+				file->init = dynamic[j].d_un.d_ptr;
+				break;
+			case DT_INIT_ARRAY:
+				file->init_array = dynamic[j].d_un.d_ptr;
+				break;
+			case DT_INIT_ARRAYSZ:
+				file->init_array_size = dynamic[j].d_un.d_val;
+				break;
+			}
+		}
+	}
+	return 0;
+}
+
+static int parse_symtab(struct loaded_file *file) {
+	const Elf64_Ehdr *elf_header = file->elf_header;
+	const Elf64_Sym *dynamic_symtab = NULL;
+	const char *dynamic_strtab = NULL;
+	unsigned int n_symbols = 0;
+	const Elf64_Versym *versym = NULL;
+	const Elf64_Shdr *verdef_section = NULL;
+	const Elf64_Shdr *verneed_section = NULL;
+
+	for (unsigned int i = 0; i < elf_header->e_shnum; i++) {
+		const Elf64_Shdr *section = (void *)((unsigned long)file->image +
+					       elf_header->e_shoff +
+					       elf_header->e_shentsize * i);
+		if (section->sh_type == SHT_DYNSYM) {
+			Elf64_Word strtab_link = section->sh_link;
+			const Elf64_Shdr *strtab_section;
+			size_t count;
+			if (section->sh_entsize == 0 ||
+			    strtab_link >= elf_header->e_shnum)
+				return -EINVAL;
+			dynamic_symtab = (void *)((unsigned long)file->image +
+						  section->sh_offset);
+			count = section->sh_size / section->sh_entsize;
+			if (count > UINT_MAX)
+				return -EOVERFLOW;
+			n_symbols = (unsigned int)count;
+			strtab_section = (void *)((unsigned long)file->image +
+						  elf_header->e_shoff +
+						  elf_header->e_shentsize *
+							  (unsigned long)strtab_link);
+			dynamic_strtab = (void *)((unsigned long)file->image +
+						  strtab_section->sh_offset);
+		} else if (section->sh_type == SHT_GNU_versym) {
+			versym = (void *)((unsigned long)file->image +
+					  section->sh_offset);
+		} else if (section->sh_type == SHT_GNU_verdef) {
+			verdef_section = section;
+		} else if (section->sh_type == SHT_GNU_verneed) {
+			verneed_section = section;
+		}
+	}
+	if (!dynamic_strtab || !dynamic_symtab)
+		return 0;
+
+	struct symtab_list *new = calloc(1, sizeof(*new));
+	if (!new)
+		return -ENOMEM;
+	new->strtab = dynamic_strtab;
+	new->symtab = dynamic_symtab;
+	new->n_symbols = n_symbols;
+	new->versym = versym;
+	new->their_base = file->their_base;
+	new->image = file->image;
+	new->image_size = file->image_size;
+	new->file = file;
+	if (verdef_section)
+		new->verdefs = parse_verdef(file->image, verdef_section,
+					    dynamic_strtab);
+	if (verneed_section)
+		new->verneeds = parse_verneed(file->image, verneed_section,
+					      dynamic_strtab);
+	file->symtab = new;
+	return 0;
+}
+
+static void register_symtab(struct client_info *client,
+			    struct loaded_file *file) {
+	struct symtab_list *new = file->symtab;
+
+	if (!new)
+		return;
+	if (!client->symtabs) {
+		client->symtabs = new;
+	} else {
+		struct symtab_list *tail = client->symtabs;
+		while (tail->next)
+			tail = tail->next;
+		tail->next = new;
+	}
+	dump_symbols(client);
+}
+
+static void free_loaded_file(struct loaded_file *file) {
+	struct mmap_list *l = file->mmaps;
+	struct symtab_list *symtab = file->symtab;
+
+	while (l) {
+		struct mmap_list *next = l->next;
+		if (l->our_fd_private && l->our_fd >= 0)
+			close(l->our_fd);
+		free(l);
+		l = next;
+	}
+	if (file->our_base && file->our_base != MAP_FAILED && file->max_addr)
+		munmap(file->our_base, file->max_addr);
+	if (file->image && file->image != MAP_FAILED)
+		munmap(file->image, file->image_size);
+	if (symtab) {
+		struct version_def *def = symtab->verdefs;
+		struct version_need *need = symtab->verneeds;
+		while (def) {
+			struct version_def *next = def->next;
+			free(def);
+			def = next;
+		}
+		while (need) {
+			struct version_need *next = need->next;
+			free(need);
+			need = next;
+		}
+		free(symtab);
+	}
+	free(file);
+}
+
+static void free_client_files(struct client_info *client) {
+	struct loaded_file *file = client->files;
+
+	while (file) {
+		struct loaded_file *next = file->next;
+		int fd = file->fd;
+		free_loaded_file(file);
+		if (fd >= 0)
+			close(fd);
+		file = next;
+	}
+	client->files = NULL;
+	client->files_tail = NULL;
+	client->executable = NULL;
+	client->symtabs = NULL;
+}
+
+static struct loaded_file *plan_loaded_file(struct client_info *client,
+					    int file_id, int fd,
+					    size_t stat_length, bool call) {
+	struct loaded_file *file = calloc(1, sizeof(*file));
+	int saved_n_maps = client->n_maps;
+	int saved_n_exec_maps = client->n_exec_maps;
+	int r;
+
+	if (!file)
+		return NULL;
+	file->file_id = file_id;
+	file->fd = fd;
+	file->call = call;
+	file->image_size = stat_length;
+	file->image = mmap(NULL, stat_length, PROT_READ, MAP_PRIVATE, fd, 0);
+	if (file->image == MAP_FAILED)
+		goto fail;
+	if (stat_length < sizeof(Elf64_Ehdr))
+		goto fail;
+	file->elf_header = file->image;
+	const Elf64_Ehdr *elf_header = file->elf_header;
 	if (memcmp(elf_header->e_ident, ELFMAG, SELFMAG) != 0 ||
-	    elf_header->e_machine != ELF_MACHINE) {
-		fprintf(stderr, "Not a valid ELF file\n");
-		goto finish;
+	    elf_header->e_machine != ELF_MACHINE ||
+	    (elf_header->e_type != ET_EXEC && elf_header->e_type != ET_DYN) ||
+	    elf_header->e_phentsize != sizeof(Elf64_Phdr) ||
+	    elf_header->e_shentsize != sizeof(Elf64_Shdr)) {
+		fprintf(stderr, "Not a supported ELF file\n");
+		goto fail;
 	}
 
-	// Check ELF segments
-	unsigned long max_addr = 0;
-	unsigned long relro_start = 0, relro_end = 0;
-	struct mmap_list *list = NULL, *tail = NULL;
 	for (unsigned int i = 0; i < elf_header->e_phnum; i++) {
-		Elf64_Phdr *elf_segment = (void *)((unsigned long)image +
-						   elf_header->e_phoff + elf_header->e_phentsize * i);
-
-		if (elf_segment->p_type == PT_GNU_RELRO) {
-			relro_start = elf_segment->p_vaddr & PAGE_MASK;
-			relro_end = PAGE_ALIGN_UP(elf_segment->p_vaddr +
-						  elf_segment->p_memsz);
-		}
-
-		// TODO check if ELF headers and dynamic stuff is only
-		// needed by server and not in client
-		if (elf_segment->p_type == PT_LOAD) {
-			// Loadable segment
-			unsigned long offset = elf_segment->p_offset;
-			unsigned long vaddr = elf_segment->p_vaddr;
-			unsigned long align = vaddr & ~PAGE_MASK;
-			unsigned long length = elf_segment->p_memsz;
-			unsigned long file_length = elf_segment->p_filesz;
-			if (max_addr < vaddr + length)
-				max_addr = vaddr + length;
+		const Elf64_Phdr *segment = (void *)((unsigned long)file->image +
+					       elf_header->e_phoff +
+					       elf_header->e_phentsize * i);
+		if (segment->p_type == PT_GNU_RELRO) {
+			file->relro_start = segment->p_vaddr & PAGE_MASK;
+			file->relro_end = PAGE_ALIGN_UP(segment->p_vaddr +
+							segment->p_memsz);
+		} else if (segment->p_type == PT_TLS) {
+			if (file->has_tls ||
+			    segment->p_filesz > segment->p_memsz ||
+			    segment->p_offset + segment->p_filesz > stat_length)
+				goto fail;
+			file->has_tls = true;
+			file->tls.vaddr = segment->p_vaddr;
+			file->tls.file_size = segment->p_filesz;
+			file->tls.memory_size = segment->p_memsz;
+			file->tls.align = segment->p_align > 1 ?
+				segment->p_align :
+				1;
+			if ((file->tls.align & (file->tls.align - 1)) != 0)
+				goto fail;
+		} else if (segment->p_type == PT_LOAD) {
+			unsigned long offset;
+			unsigned long vaddr;
+			unsigned long align;
+			unsigned long length;
+			unsigned long file_length;
+			if (segment->p_memsz == 0)
+				continue;
+			offset = segment->p_offset;
+			vaddr = segment->p_vaddr;
+			align = vaddr & ~PAGE_MASK;
+			length = segment->p_memsz;
+			file_length = segment->p_filesz;
+			if (file->max_addr < vaddr + length)
+				file->max_addr = vaddr + length;
 			vaddr -= align;
 			offset -= align;
 			length += align;
 			file_length += align;
-			struct mmap_list *new = malloc(sizeof(*new));
+			struct mmap_list *new = calloc(1, sizeof(*new));
+			if (!new)
+				goto fail;
 			new->mmap.addr = (void *)vaddr;
 			new->mmap.length = file_length;
 			new->mmap.prot = 0;
-			if (elf_segment->p_flags & PF_X)
+			if (segment->p_flags & PF_X)
 				new->mmap.prot |= PROT_EXEC;
-			if (elf_segment->p_flags & PF_W)
+			if (segment->p_flags & PF_W)
 				new->mmap.prot |= PROT_WRITE;
-			if (elf_segment->p_flags & PF_R)
+			if (segment->p_flags & PF_R)
 				new->mmap.prot |= PROT_READ;
 			new->mmap.flags = MAP_FIXED_NOREPLACE | MAP_PRIVATE;
 			new->mmap.fd = 0;
 			new->mmap.offset = offset;
 			new->our_fd = fd;
 			new->file_id = file_id;
-			new->next = list;
-			list = new;
-			if (!tail)
-				tail = new;
-
-			/*
-			  If the file size is smaller than in memory
-			  size, we may have some BSS.
-			*/
+			new->next = file->mmaps;
+			file->mmaps = new;
 			if (PAGE_ALIGN_UP(file_length) < PAGE_ALIGN_UP(length)) {
-				struct mmap_list *bss = malloc(sizeof(*bss));
-				bss->mmap.addr = (void *)(vaddr + PAGE_ALIGN_UP(file_length));
-				bss->mmap.length = PAGE_ALIGN_UP(length) - PAGE_ALIGN_UP(file_length);
+				struct mmap_list *bss = calloc(1, sizeof(*bss));
+				if (!bss)
+					goto fail;
+				bss->mmap.addr = (void *)(vaddr +
+							  PAGE_ALIGN_UP(
+								  file_length));
+				bss->mmap.length = PAGE_ALIGN_UP(length) -
+					PAGE_ALIGN_UP(file_length);
 				bss->mmap.prot = new->mmap.prot;
-				bss->mmap.flags = MAP_ANONYMOUS | MAP_FIXED_NOREPLACE | MAP_PRIVATE;
-				bss->mmap.fd = -1;
-				bss->mmap.offset = 0;
+				bss->mmap.flags = MAP_FIXED_NOREPLACE |
+					MAP_PRIVATE;
+				bss->mmap.fd = 0;
 				bss->our_fd = -1;
 				bss->file_id = file_id;
-				bss->next = list;
-				list = bss;
+				bss->bss = true;
+				bss->next = file->mmaps;
+				file->mmaps = bss;
 			}
 		}
 	}
+	if (!file->mmaps)
+		goto fail;
 
-	if (!list)
-		goto finish;
-
-	/*
-	  Mmap() the segments in correct in memory positions instead
-	  of raw file order. Allocate a large block first to find an
-	  address which won't conflict with other mappings later, even
-	  when run from GDB.
-	*/
-	void *our_base = mmap(NULL, max_addr, PROT_NONE, MAP_ANONYMOUS | MAP_PRIVATE, -1, 0);
-	if (our_base == MAP_FAILED)
-		goto finish;
-	r = munmap(our_base, max_addr);
+	file->our_base = mmap(NULL, file->max_addr, PROT_NONE,
+			      MAP_ANONYMOUS | MAP_PRIVATE, -1, 0);
+	if (file->our_base == MAP_FAILED)
+		goto fail;
+	r = munmap(file->our_base, file->max_addr);
 	if (r < 0)
-		goto finish;
+		goto fail;
+	if (elf_header->e_type == ET_EXEC) {
+		file->their_base = 0;
+	} else {
+		unsigned long area = get_free_address(
+			client, file->max_addr + 2 * PAGE_SIZE);
+		file->their_base = area + PAGE_SIZE;
+	}
+	if (reserve_file_range(client, file) < 0)
+		goto fail;
 
-	unsigned long their_base = get_free_address(client, max_addr);
-	//unsigned long their_base = 0x10000000;
-
-	DPRINTF("our_base %p + %lx, their_base %lx\n", our_base, max_addr, their_base);
-
-	for (struct mmap_list *p = list; p; p = p->next) {
-		DPRINTF("M addr %p len %lx prot %d flags %d fd %d off %lx our_fd %d\n",
-			p->mmap.addr, p->mmap.length, p->mmap.prot, p->mmap.flags,
-			p->mmap.fd, p->mmap.offset, p->our_fd);
+	for (struct mmap_list *p = file->mmaps; p; p = p->next) {
 		if (p->mmap.prot & PROT_WRITE) {
-			r = copy_maps(p, our_base);
-			if (r < 0)
-				goto finish;
+			if (copy_maps(p, file->our_base) < 0)
+				goto fail;
 		} else {
-			void *base = (void *)((unsigned long)our_base + (unsigned long)p->mmap.addr);
-			DPRINTF("mmapping %p + %lx\n", base, p->mmap.length);
+			void *base = (void *)((unsigned long)file->our_base +
+					      (unsigned long)p->mmap.addr);
 			p->our_mmap = mmap(base, p->mmap.length, p->mmap.prot,
-					  p->mmap.flags | MAP_FIXED_NOREPLACE, p->our_fd, p->mmap.offset);
+					   p->mmap.flags, p->our_fd,
+					   p->mmap.offset);
 			if (p->our_mmap == MAP_FAILED)
-				goto finish;
+				goto fail;
 		}
 	}
+	if (parse_symtab(file) < 0 || parse_dynamic(file) < 0)
+		goto fail;
+	register_symtab(client, file);
+	if (client->files_tail)
+		client->files_tail->next = file;
+	else
+		client->files = file;
+	client->files_tail = file;
+	return file;
 
-	// Check ELF sections
-	Elf64_Sym *dynamic_symtab = NULL;
-	char *dynamic_strtab = NULL;
-	unsigned int n_symbols = 0;
-	Elf64_Versym *versym = NULL;
-	Elf64_Shdr *verdef_section = NULL;
-	Elf64_Shdr *verneed_section = NULL;
-	for (unsigned int i = 0; i < elf_header->e_shnum; i++) {
-		Elf64_Shdr *elf_section = (void *)((unsigned long)image +
-						   elf_header->e_shoff + elf_header->e_shentsize * i);
-		if (elf_section->sh_type == SHT_DYNSYM) {
-			dynamic_symtab = (void *)((unsigned long)image +
-						  elf_section->sh_offset);
-			n_symbols = elf_section->sh_size /
-				elf_section->sh_entsize;
-			Elf64_Word strtab_link = elf_section->sh_link;
-			Elf64_Shdr *strtab_section = (void *)((unsigned long)image +
-							      elf_header->e_shoff +
-							      elf_header->e_shentsize *
-							      (unsigned long)strtab_link);
-			dynamic_strtab = (void *)((unsigned long)image +
-						  strtab_section->sh_offset);
-		} else if (elf_section->sh_type == SHT_GNU_versym) {
-			versym = (void *)((unsigned long)image + elf_section->sh_offset);
-		} else if (elf_section->sh_type == SHT_GNU_verdef) {
-			verdef_section = elf_section;
-		} else if (elf_section->sh_type == SHT_GNU_verneed) {
-			verneed_section = elf_section;
-		}
-	}
-
-	if (dynamic_strtab && dynamic_symtab) {
-		struct symtab_list *new = malloc(sizeof(*new));
-		new->strtab = dynamic_strtab;
-		new->symtab = dynamic_symtab;
-		new->n_symbols = n_symbols;
-		new->versym = versym;
-		new->verdefs = NULL;
-		new->verneeds = NULL;
-		new->their_base = their_base;
-		new->image = image;
-		new->image_size = stat_length;
-		new->next = client->symtabs;
-
-		if (verdef_section)
-			new->verdefs = parse_verdef(image, verdef_section, dynamic_strtab);
-		if (verneed_section)
-			new->verneeds = parse_verneed(image, verneed_section, dynamic_strtab);
-
-		client->symtabs = new;
-		dump_symbols(client);
-	}
-
-	// Handle relocations
-	for (unsigned int i = 0; i < elf_header->e_shnum; i++) {
-		Elf64_Shdr *elf_section = (void *)((unsigned long)image +
-						   elf_header->e_shoff + elf_header->e_shentsize * i);
-		// x86_64: RELA only
-		if (elf_section->sh_type == SHT_RELA) {
-			r = process_rela(client, list, elf_section, our_base, their_base);
-			if (r < 0)
-				goto finish;
-		}
-	}
-
-	for (struct mmap_list *l = list; l; l = l->next)
-		l->n_ranges = classify_segment(l, relro_start, relro_end);
-
-	unsigned long low = ULONG_MAX, high = 0;
-	unsigned long exec_low = ULONG_MAX, exec_high = 0;
-	// Send file descriptors and mmap commands to client
-	for (struct mmap_list *l = list; l; l = l->next) {
-		DPRINTF("M addr %p len %lx prot %d flags %d fd %d off %lx our_fd %d\n",
-			l->mmap.addr, l->mmap.length, l->mmap.prot, l->mmap.flags,
-			l->mmap.fd, l->mmap.offset, l->our_fd);
-
-		// Flush in memory modifications to memfd
-		if (l->mmap.prot & PROT_WRITE && l->our_fd != -1 && l->our_mmap != NULL)
-			pwrite(l->our_fd, l->our_mmap, l->mmap.length, 0);
-
-		// TODO only send descriptors once, there's probably
-		// only two per file
-		if (l->mmap.fd != -1) {
-			r = send_fd(client, l->our_fd);
-			if (r < 0) {
-				fprintf(stderr, "send_fd: %s\n", strerror(-r));
-				goto finish;
-			}
-		}
-
-		for (size_t i = 0; i < l->n_ranges; i++) {
-			struct mapping_range *range = &l->ranges[i];
-
-			r = send_mmap(client, (void *)(their_base + range->start),
-				      range->stop - range->start, range->prot,
-				      l->mmap.flags, l->mmap.fd, range->offset);
-			if (r < 0) {
-				fprintf(stderr, "send_mmap: %s\n", strerror(-r));
-				goto finish;
-			}
-		}
-
-		if (low > their_base + (unsigned long)l->mmap.addr)
-			low = their_base + (unsigned long)l->mmap.addr;
-		if (high < their_base + (unsigned long)l->mmap.addr + l->mmap.length)
-			high = their_base + (unsigned long)l->mmap.addr + l->mmap.length;
-
-		if (l->mmap.prot & PROT_EXEC) {
-			if (exec_low > their_base + (unsigned long)l->mmap.addr)
-				exec_low = their_base + (unsigned long)l->mmap.addr;
-			if (exec_high < their_base + (unsigned long)l->mmap.addr + l->mmap.length)
-				exec_high = their_base + (unsigned long)l->mmap.addr + l->mmap.length;
-		}
-
-		if (l->mmap.fd != -1) {
-			r = send_close(client, l->mmap.fd);
-			if (r < 0) {
-				fprintf(stderr, "send_close: %s\n", strerror(-r));
-				goto finish;
-			}
-		}
-	}
-
-	// Map guard pages, the mappings may end mid-page
-	high = PAGE_ALIGN_UP(high);
-	r = send_mmap(client, (void *)(low - PAGE_SIZE), PAGE_SIZE, PROT_NONE,
-		      MAP_ANONYMOUS | MAP_FIXED_NOREPLACE | MAP_PRIVATE, -1, 0);
-	if (r < 0) {
-		fprintf(stderr, "send_mmap: %s\n", strerror(-r));
-		goto finish;
-	}
-	r = send_mmap(client, (void *)high, PAGE_SIZE, PROT_NONE,
-		      MAP_ANONYMOUS | MAP_FIXED_NOREPLACE | MAP_PRIVATE, -1, 0);
-	if (r < 0) {
-		fprintf(stderr, "send_mmap: %s\n", strerror(-r));
-		goto finish;
-	}
-
-	if (list) {
-		tail->next = client->mmaps;
-		client->mmaps = list;
-
-		client->maps[client->n_maps].start = low - PAGE_SIZE;
-		client->maps[client->n_maps].stop = high + PAGE_SIZE;
-		client->n_maps++;
-
-		if (exec_low != ULONG_MAX) {
-			DPRINTF("exec start %lx stop %lx\n", exec_low, exec_high);
-			client->exec_maps[client->n_exec_maps].start = exec_low;
-			client->exec_maps[client->n_exec_maps].stop = exec_high;
-			client->n_exec_maps++;
-		}
-	}
-
-	if (call) {
-		r = add_seccomp(client);
-		if (r < 0)
-			goto finish;
-
-		r = send_call(client, their_base + elf_header->e_entry);
-		if (r < 0) {
-			fprintf(stderr, "send_call: %s\n", strerror(-r));
-			goto finish;
-		}
-	}
-
-	ret = their_base;
-finish:
-	return ret;
+fail:
+	fprintf(stderr, "Can't plan file descriptor %d\n", fd);
+	client->n_maps = saved_n_maps;
+	client->n_exec_maps = saved_n_exec_maps;
+	free_loaded_file(file);
+	return NULL;
 }
 
-// Check file properties and process it if OK
-static unsigned long process_file(struct client_info *client, int file_id,
-				  const char *file, bool call) {
-	int r;
-	unsigned long ret = -1;
-
-	int fd = open(file, O_RDONLY);
-	if (fd < 0) {
-		fprintf(stderr, "Bad file %s, ignoring\n", file);
-		return -1;
-	}
-
+static struct loaded_file *process_file(struct client_info *client, int file_id,
+					const char *path, bool call) {
+	struct loaded_file *file = NULL;
 	struct stat st;
-	r = fstat(fd, &st);
-	if (r < 0) {
-		fprintf(stderr, "Can't stat %s, ignoring\n", file);
+	int fd;
+
+	if (path[0] != '/') {
+		fprintf(stderr, "File %d path isn't absolute, ignoring\n", file_id);
+		return NULL;
+	}
+	fd = open(path, O_RDONLY);
+	if (fd < 0) {
+		fprintf(stderr, "Bad file %d, ignoring\n", file_id);
+		return NULL;
+	}
+	if (fstat(fd, &st) < 0) {
+		fprintf(stderr, "Can't stat file %d, ignoring\n", file_id);
 		goto finish;
 	}
-
-	// The file must be a regular file or a symlink
 	if (!S_ISREG(st.st_mode) && !S_ISLNK(st.st_mode)) {
-		fprintf(stderr, "Bad file type for %s, ignoring\n", file);
+		fprintf(stderr, "Bad file type for %d, ignoring\n", file_id);
 		goto finish;
 	}
-
-	/*
-	  The file must be world readable (in case the server runs
-	  with different privileges than the client)
-	*/
 	if ((st.st_mode & S_IROTH) != S_IROTH) {
-		fprintf(stderr, "File %s isn't world readable, ignoring\n", file);
+		fprintf(stderr, "File %d isn't world readable, ignoring\n", file_id);
 		goto finish;
 	}
-
-	// Check if client domain is allowed to execute the file
 	if (selinux_enabled) {
 		char *filecon;
-		r = fgetfilecon_raw(fd, &filecon);
-		if (r < 0)
+		if (fgetfilecon_raw(fd, &filecon) < 0)
 			goto finish;
-
-		r = selinux_check_access(client->pidcon, filecon, "file", "execute",
-					 NULL);
+		selinux_check_access(client->pidcon, filecon, "file", "execute",
+				     NULL);
 		freecon(filecon);
-
-		// TODO maybe more checks like:
-		// file { open read map }
-		// process { execheap execmem execmod execstack }
-
-		// TODO remove #if 0: fix check above to consider also
-		// whether the domain is permissive
-#if 0
-		if (r < 0)
-			goto finish;
-#endif
 	}
-
-	ret = process_relocations(client, file_id, fd, st.st_size, call);
-	if (ret < 0)
-		goto finish;
+	file = plan_loaded_file(client, file_id, fd, st.st_size, call);
+	if (file)
+		return file;
 
 finish:
 	close(fd);
-
-	return ret;
+	return NULL;
 }
 
-// Load a profile file
+static int assign_tls(struct client_info *client) {
+	unsigned long used = 0;
+	unsigned long max_align = 1;
+	unsigned int count = 0;
+
+	for (struct loaded_file *file = client->files; file; file = file->next) {
+		if (!file->has_tls)
+			continue;
+		if (used > (unsigned long)LONG_MAX ||
+		    file->tls.memory_size > (unsigned long)LONG_MAX - used ||
+		    used + file->tls.memory_size >
+			    ULONG_MAX - (file->tls.align - 1))
+			return -EOVERFLOW;
+		count++;
+		used = align_up(used + file->tls.memory_size, file->tls.align);
+		if (used > (unsigned long)LONG_MAX)
+			return -EOVERFLOW;
+		file->tls.id = count;
+		file->tls.offset = -(long)used;
+		if (file->tls.align > max_align)
+			max_align = file->tls.align;
+	}
+	if (used > ULONG_MAX - (max_align - 1))
+		return -EOVERFLOW;
+	client->tls_size = align_up(used, max_align);
+	if (client->tls_size > (unsigned long)LONG_MAX)
+		return -EOVERFLOW;
+	client->tls_count = count;
+	return 0;
+}
+
+static int relocate_files(struct client_info *client) {
+	for (unsigned int pass = 0; pass < 2; pass++) {
+		for (struct loaded_file *file = client->files; file;
+		     file = file->next) {
+			const Elf64_Ehdr *elf_header = file->elf_header;
+			for (unsigned int i = 0; i < elf_header->e_shnum; i++) {
+				const Elf64_Shdr *section =
+					(void *)((unsigned long)file->image +
+						 elf_header->e_shoff +
+						 elf_header->e_shentsize * i);
+				if (section->sh_type != SHT_RELA)
+					continue;
+				int r = process_rela(client, file, section,
+						     pass == 1);
+				if (r < 0)
+					return r;
+			}
+		}
+	}
+	return 0;
+}
+
+static int send_file_mappings(struct client_info *client,
+			      struct loaded_file *file) {
+	unsigned long low = ULONG_MAX;
+	unsigned long high = 0;
+
+	for (struct mmap_list *l = file->mmaps; l; l = l->next)
+		l->n_ranges = classify_segment(l, file->relro_start,
+					       file->relro_end);
+	for (struct mmap_list *l = file->mmaps; l; l = l->next) {
+		if (l->mmap.prot & PROT_WRITE && l->our_fd >= 0 && l->our_mmap) {
+			size_t length = PAGE_ALIGN_UP(l->mmap.length);
+			ssize_t written = pwrite(l->our_fd, l->our_mmap, length,
+						 0);
+			if (written != (ssize_t)length)
+				return -EIO;
+		}
+		if (l->mmap.fd != -1) {
+			int r = send_fd(client, l->our_fd);
+			if (r < 0)
+				return r;
+		}
+		for (size_t i = 0; i < l->n_ranges; i++) {
+			struct mapping_range *range = &l->ranges[i];
+			int r = send_mmap(
+				client, (void *)(file->their_base + range->start),
+				range->stop - range->start, range->prot,
+				l->mmap.flags, l->mmap.fd, range->offset);
+			if (r < 0)
+				return r;
+		}
+		unsigned long start = file->their_base +
+			(unsigned long)l->mmap.addr;
+		if (start < low)
+			low = start;
+		if (start + l->mmap.length > high)
+			high = start + l->mmap.length;
+		if (l->mmap.fd != -1) {
+			int r = send_close(client, l->mmap.fd);
+			if (r < 0)
+				return r;
+		}
+	}
+	high = PAGE_ALIGN_UP(high);
+	int r = send_mmap(client, (void *)(low - PAGE_SIZE), PAGE_SIZE, PROT_NONE,
+			  MAP_ANONYMOUS | MAP_FIXED_NOREPLACE | MAP_PRIVATE, -1,
+			  0);
+	if (r < 0)
+		return r;
+	return send_mmap(client, (void *)high, PAGE_SIZE, PROT_NONE,
+			 MAP_ANONYMOUS | MAP_FIXED_NOREPLACE | MAP_PRIVATE, -1,
+			 0);
+}
+
+static int send_all_mappings(struct client_info *client) {
+	for (struct loaded_file *file = client->files; file; file = file->next) {
+		int r = send_file_mappings(client, file);
+		if (r < 0)
+			return r;
+	}
+	return 0;
+}
+
+static int setup_tls(struct client_info *client) {
+	const size_t tcb_size = 2 * sizeof(unsigned long);
+	const size_t dtv_entry_size = 2 * sizeof(unsigned long);
+	size_t dtv_size;
+	size_t total;
+	size_t map_length;
+	unsigned long base;
+	unsigned long thread_pointer;
+	int fd = -1;
+	int r = -1;
+
+	if (client->tls_count == 0)
+		return 0;
+	if ((size_t)client->tls_count + 1 > SIZE_MAX / dtv_entry_size ||
+	    client->tls_size > SIZE_MAX - tcb_size)
+		return -EOVERFLOW;
+	dtv_size = ((size_t)client->tls_count + 1) * dtv_entry_size;
+	if (dtv_size > SIZE_MAX - client->tls_size - tcb_size)
+		return -EOVERFLOW;
+	total = client->tls_size + tcb_size + dtv_size;
+	if (total > SIZE_MAX - (PAGE_SIZE - 1))
+		return -EOVERFLOW;
+	map_length = PAGE_ALIGN_UP(total);
+	if (map_length > ULONG_MAX - 2 * PAGE_SIZE)
+		return -EOVERFLOW;
+	base = get_free_address(client, map_length + 2 * PAGE_SIZE) + PAGE_SIZE;
+	thread_pointer = base + client->tls_size;
+	if (reserve_range(client, base, base + map_length, 0, 0) < 0)
+		return -EEXIST;
+	fd = memfd_create("ld-so-server TLS", MFD_CLOEXEC);
+	if (fd < 0)
+		return -errno;
+	if (ftruncate(fd, map_length) < 0) {
+		r = -errno;
+		goto finish;
+	}
+	for (struct loaded_file *file = client->files; file; file = file->next) {
+		if (!file->has_tls)
+			continue;
+		long offset = (long)client->tls_size + file->tls.offset;
+		unsigned long pointer = thread_pointer + file->tls.offset;
+		unsigned long dtv[2] = { pointer, 0 };
+		if (offset < 0 ||
+		    (unsigned long)offset + file->tls.memory_size >
+			    client->tls_size) {
+			r = -EINVAL;
+			goto finish;
+		}
+		if (file->tls.file_size &&
+		    pwrite(fd,
+			   (void *)((unsigned long)file->our_base +
+				    file->tls.vaddr),
+			   file->tls.file_size,
+			   offset) != (ssize_t)file->tls.file_size) {
+			r = -EIO;
+			goto finish;
+		}
+		if (pwrite(fd, dtv, sizeof(dtv),
+			   client->tls_size + tcb_size +
+				   file->tls.id * dtv_entry_size) !=
+		    (ssize_t)sizeof(dtv)) {
+			r = -EIO;
+			goto finish;
+		}
+	}
+	unsigned long tcb[2] = { thread_pointer, thread_pointer + tcb_size };
+	if (pwrite(fd, tcb, sizeof(tcb), client->tls_size) !=
+	    (ssize_t)sizeof(tcb)) {
+		r = -EIO;
+		goto finish;
+	}
+	r = send_fd(client, fd);
+	if (r < 0)
+		goto finish;
+	r = send_mmap(client, (void *)base, map_length, PROT_READ | PROT_WRITE,
+		      MAP_FIXED_NOREPLACE | MAP_PRIVATE, 0, 0);
+	if (r < 0)
+		goto finish;
+	r = send_close(client, 0);
+	if (r < 0)
+		goto finish;
+	r = send_mmap(client, (void *)(base - PAGE_SIZE), PAGE_SIZE, PROT_NONE,
+		      MAP_ANONYMOUS | MAP_FIXED_NOREPLACE | MAP_PRIVATE, -1, 0);
+	if (r < 0)
+		goto finish;
+	r = send_mmap(client, (void *)(base + map_length), PAGE_SIZE, PROT_NONE,
+		      MAP_ANONYMOUS | MAP_FIXED_NOREPLACE | MAP_PRIVATE, -1, 0);
+	if (r < 0)
+		goto finish;
+	r = send_set_fs(client, thread_pointer);
+
+finish:
+	if (fd >= 0)
+		close(fd);
+	return r;
+}
+
+static int run_constructors(struct client_info *client) {
+	for (unsigned int pass = 0; pass < 2; pass++) {
+		for (struct loaded_file *file = client->files; file;
+		     file = file->next) {
+			if (file->call != (pass == 1))
+				continue;
+			if (file->init) {
+				int r = send_call(client,
+						  file->their_base + file->init);
+				if (r < 0)
+					return r;
+			}
+			if (!file->init_array || !file->init_array_size)
+				continue;
+			if (file->init_array_size % sizeof(unsigned long) != 0)
+				return -EINVAL;
+			for (unsigned long offset = 0;
+			     offset < file->init_array_size;
+			     offset += sizeof(unsigned long)) {
+				unsigned long address = *(
+					unsigned long *)((unsigned long)file->our_base +
+							 file->init_array +
+							 offset);
+				if (address) {
+					int r = send_call(client, address);
+					if (r < 0)
+						return r;
+				}
+			}
+		}
+	}
+	return 0;
+}
+
+static struct loaded_file *find_file(struct client_info *client, int file_id) {
+	for (struct loaded_file *file = client->files; file; file = file->next) {
+		if (file->file_id == file_id)
+			return file;
+	}
+	return NULL;
+}
+
+struct profile_command {
+	char type;
+	int file_id;
+	char *path;
+};
+
 static bool process_profile(struct client_info *client, const char *prefix) {
 	int r;
+	bool found = false;
+	bool ok = false;
+	struct profile_command commands[MAX_FILES * 2] = { 0 };
+	size_t n_commands = 0;
 #ifdef FORCE_UNIT
-	// Test use
 	FILE *f = fopen(FORCE_UNIT, "r");
 	DPRINTF("Forced profile %s\n", FORCE_UNIT);
 #else
 	char path[4096];
 
-	r = snprintf(path, sizeof(path), "%s/ld.so.daemon/%s.profile",
-		     prefix, client->unit);
+	r = snprintf(path, sizeof(path), "%s/ld.so.daemon/%s.profile", prefix,
+		     client->unit);
 	if (r < 0 || r > sizeof(path))
 		return false;
-
 	FILE *f = fopen(path, "r");
 #endif
-
 	if (!f)
 		return false;
+	found = true;
 
-	unsigned long base[MAX_FILES];
-	memset(base, 0, sizeof(base));
 	for (;;) {
 		char line[BUFSIZ];
-		char *s = fgets(line, sizeof(line), f);
-		if (!s)
-			goto finish;
-
+		if (!fgets(line, sizeof(line), f))
+			break;
 		if (line[strlen(line) - 1] == '\n')
 			line[strlen(line) - 1] = '\0';
-
 		size_t len = strlen(line);
 		DPRINTF("Got line %s\n", line);
-		switch (*line) {
-		case '#':
-		case '\0':
+		if (line[0] == '#' || line[0] == '\0')
 			continue;
-		case 'E':    // Executable
-		case 'L': {  // Library
-			assert(len > 2);
-			char *endptr;
-			int file_id = strtoul(line + 2, &endptr, 0);
-			assert(endptr > line + 2);
-			assert(file_id >= 0 && file_id < MAX_FILES);
-			assert(*endptr != '\0');
-			endptr++;
-			assert(*endptr != '\0');
-			bool call = false;
-			if (*line == 'E')
-				call = true;
-			base[file_id] = process_file(client, file_id, endptr, call);
-			if (base[file_id] == (unsigned long)-1)
-				fprintf(stderr, "Can't load file %d: %s\n",
-					file_id, endptr);
-			DPRINTF("mmap base[%d] %lx\n", file_id, base[file_id]);
+		if (line[0] != 'E' && line[0] != 'L' && line[0] != 'W')
 			break;
-		}
-		case 'W': { // make Writable segments read-only
-			assert(len > 2);
-			char *endptr;
-			int file_id = strtoul(line + 2, &endptr, 0);
-			assert(endptr > line + 2);
-			assert(file_id >= 0 && file_id < MAX_FILES);
-			if (base[file_id] == 0 ||
-			    base[file_id] == (unsigned long)-1) {
-				fprintf(stderr, "File %d not loaded, can't protect\n",
-					file_id);
-				break;
-			}
-			r = protect_writable_segments(client, base[file_id],
-						       file_id);
-			if (r < 0)
-				fprintf(stderr, "Can't protect file %d: %s\n",
-					file_id, strerror(-r));
-			break;
-		}
-		default:
+		if (len <= 2 || n_commands >= MAX_FILES * 2)
 			goto finish;
+		char *endptr;
+		int file_id = strtoul(line + 2, &endptr, 0);
+		if (endptr == line + 2 || file_id < 0 || file_id >= MAX_FILES)
+			goto finish;
+		commands[n_commands].type = line[0];
+		commands[n_commands].file_id = file_id;
+		if (line[0] != 'W') {
+			if (*endptr == '\0' || endptr[1] == '\0')
+				goto finish;
+			commands[n_commands].path = strdup(endptr + 1);
+			if (!commands[n_commands].path)
+				goto finish;
 		}
+		n_commands++;
 	}
 
-	// TODO mappings are never unmapped.
+	for (unsigned int pass = 0; pass < 2; pass++) {
+		for (size_t i = 0; i < n_commands; i++) {
+			bool call = commands[i].type == 'E';
+			if (call != (pass == 0) || commands[i].type == 'W')
+				continue;
+			if (call && client->executable) {
+				fprintf(stderr,
+					"Multiple executables in profile\n");
+				goto finish;
+			}
+			struct loaded_file *file = process_file(
+				client, commands[i].file_id, commands[i].path,
+				call);
+			if (!file) {
+				fprintf(stderr, "Can't load file %d\n",
+					commands[i].file_id);
+				goto finish;
+			}
+			if (call)
+				client->executable = file;
+		}
+	}
+	r = assign_tls(client);
+	if (r < 0) {
+		fprintf(stderr, "Can't assign TLS: %s\n", strerror(-r));
+		goto finish;
+	}
+	r = relocate_files(client);
+	if (r < 0) {
+		fprintf(stderr, "Can't relocate files: %s\n", strerror(-r));
+		goto finish;
+	}
+	r = send_all_mappings(client);
+	if (r < 0) {
+		fprintf(stderr, "Can't send mappings: %s\n", strerror(-r));
+		goto finish;
+	}
+	for (struct loaded_file *file = client->files; file; file = file->next) {
+		if (file->fd >= 0)
+			close(file->fd);
+		file->fd = -1;
+	}
+	r = setup_tls(client);
+	if (r < 0) {
+		fprintf(stderr, "Can't set up TLS: %s\n", strerror(-r));
+		goto finish;
+	}
+	for (size_t i = 0; i < n_commands; i++) {
+		if (commands[i].type != 'W')
+			continue;
+		struct loaded_file *file = find_file(client, commands[i].file_id);
+		if (!file) {
+			fprintf(stderr, "File %d not loaded, can't protect\n",
+				commands[i].file_id);
+			continue;
+		}
+		r = protect_writable_segments(client, file);
+		if (r < 0)
+			fprintf(stderr, "Can't protect file %d: %s\n",
+				file->file_id, strerror(-r));
+	}
+	if (client->executable) {
+		if (add_seccomp(client) < 0 || run_constructors(client) < 0)
+			goto finish;
+		r = send_call(client,
+			      client->executable->their_base +
+				      client->executable->elf_header->e_entry);
+		if (r < 0)
+			goto finish;
+	}
+	ok = true;
 
 finish:
+	for (struct loaded_file *file = client->files; file; file = file->next) {
+		if (file->fd >= 0)
+			close(file->fd);
+		file->fd = -1;
+	}
+	for (size_t i = 0; i < n_commands; i++)
+		free(commands[i].path);
 	fclose(f);
-	return true;
+	if (found && !ok)
+		fprintf(stderr, "Failed to process profile\n");
+	return found;
 }
 
 /*
@@ -1578,6 +2154,7 @@ static void process_client(int client_fd) {
 	process_profiles(&client);
 
 finish:
+	free_client_files(&client);
 	free(client.unit);
 	if (client.pidcon)
 		freecon(client.pidcon);
