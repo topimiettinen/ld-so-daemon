@@ -7,6 +7,7 @@ project('ld-so-daemon',
   license: ['LGPL-2.1-or-later', 'BSD-3-Clause'],
 )
 
+cc = meson.get_compiler('c')
 conf = configuration_data()
 prefixdir = get_option('prefix')
 libdir = prefixdir / 'lib'
@@ -95,6 +96,32 @@ if get_option('b_coverage') != true and get_option('b_sanitize') == 'none'
     capture: true,
     command: [gen, '@0@/reloc_test'.format(meson.build_root())]
     )
+
+  stock_hello = executable('stock_hello',
+    'stock_hello.c',
+    link_args: ['-Wl,-z,relro,-z,now'],
+    pie: true,
+  )
+
+  libc_path = run_command(
+    cc.cmd_array() + ['-print-file-name=libc.so.6'],
+    check: true).stdout().strip()
+  ld_linux_path = run_command(
+    cc.cmd_array() + ['-print-file-name=ld-linux-x86-64.so.2'],
+    check: true).stdout().strip()
+  if not libc_path.startswith('/') or not ld_linux_path.startswith('/')
+    error('Could not locate the C runtime and dynamic loader')
+  endif
+
+  stock_profile_conf = configuration_data()
+  stock_profile_conf.set('LIBC_PATH', libc_path)
+  stock_profile_conf.set('LD_LINUX_PATH', ld_linux_path)
+  stock_profile_conf.set('STOCK_HELLO_PATH', stock_hello.full_path())
+  configure_file(
+    input: 'stock_hello.profile.in',
+    output: 'STOCK_TEST',
+    configuration: stock_profile_conf,
+  )
 endif
 
 test_2 = executable('test_2',
