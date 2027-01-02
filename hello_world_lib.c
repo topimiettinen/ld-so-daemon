@@ -63,3 +63,11 @@ ssize_t sys_write(int fd, const void *buf, size_t count) {
 		     : "rcx", "r11", "memory");
 	return r;
 }
+
+// Version 2.0 variant of sys_write with additional behavior
+ssize_t sys_write_v2(int fd, const void *buf, size_t count) {
+	// Version 2.0 adds a simple prefix before writing
+	static const char prefix[] = "[v2] ";
+	sys_write(fd, prefix, sizeof(prefix) - 1);
+	return sys_write(fd, buf, count);
+}

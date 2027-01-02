@@ -44,6 +44,8 @@ Features include:
 - guard pages are installed around DSOs with mmap(..., PROT_NONE, ...)
 - system calls are allowed only from known executable segments
 - pages covered by `PT_GNU_RELRO` are mapped read-only directly after server-side relocation, while other writable pages remain writable (profile `W` can override this)
+- versioned symbols are resolved by matching both symbol name and version
+  (`.gnu.version_d`, `.gnu.version_r` and `.gnu.version` sections)
 
 Future features should include:
 - make GOT and PLT read-only for the client when possible

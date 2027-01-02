@@ -42,7 +42,8 @@ if get_option('b_coverage') != true and get_option('b_sanitize') == 'none'
     'hello_world_lib.c',
     c_args: ['-nostdlib', '-nostartfiles', '-shared', '-fPIC',
              '-fno-stack-protector'],
-    link_args: ['-nostdlib', '-nostartfiles', '-shared', '-fPIC'],
+    link_args: ['-nostdlib', '-nostartfiles', '-shared', '-fPIC',
+                '-Wl,--version-script=' + meson.source_root() / 'hello_world_lib.map'],
   )
 
   test_1 = executable('test_1',
