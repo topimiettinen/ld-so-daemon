@@ -31,11 +31,11 @@ absolute path to a world readable regular file or a symlink.
 
 ## Generating profiles
 
-`generator.py` emits a profile for a dynamically linked executable,
+`src/test/generator.py` emits a profile for a dynamically linked executable,
 resolving its `DT_NEEDED` shared libraries with `readelf`:
 
 ```sh
-python3 generator.py ./builddir/test_1 > myunit.profile
+python3 src/test/generator.py ./builddir/test_1 > myunit.profile
 ```
 
 The generator is intended to be run when the programs or libraries
