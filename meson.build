@@ -40,15 +40,15 @@ if get_option('b_coverage') != true and get_option('b_sanitize') == 'none'
   )
 
   test_1_lib = shared_library('test_1_lib',
-    'hello_world_lib.c',
+    'src/test/hello_world_lib.c',
     c_args: ['-nostdlib', '-nostartfiles', '-shared', '-fPIC',
              '-fno-stack-protector'],
     link_args: ['-nostdlib', '-nostartfiles', '-shared', '-fPIC',
-                '-Wl,--version-script=' + meson.source_root() / 'hello_world_lib.map'],
+                '-Wl,--version-script=' + meson.source_root() / 'src/test/hello_world_lib.map'],
   )
 
   test_1 = executable('test_1',
-    'hello_world.c',
+    'src/test/hello_world.c',
     link_with: test_1_lib,
     c_args: ['-nostdlib', '-nostartfiles', '-shared', '-fPIC',
              '-fno-stack-protector'],
@@ -57,7 +57,7 @@ if get_option('b_coverage') != true and get_option('b_sanitize') == 'none'
   )
 
   reloc_lib = shared_library('reloc_lib',
-    'reloc_lib.c',
+    'src/test/reloc_lib.c',
     c_args: ['-nostdlib', '-nostartfiles', '-shared', '-fPIC',
              '-fno-stack-protector', '-fno-asynchronous-unwind-tables',
              '-fno-unwind-tables'],
@@ -67,7 +67,7 @@ if get_option('b_coverage') != true and get_option('b_sanitize') == 'none'
   )
 
   reloc_test = executable('reloc_test',
-    'reloc_main.c',
+    'src/test/reloc_main.c',
     link_with: reloc_lib,
     c_args: ['-nostdlib', '-nostartfiles', '-fno-PIC',
              '-fno-stack-protector', '-fno-asynchronous-unwind-tables',
@@ -78,7 +78,7 @@ if get_option('b_coverage') != true and get_option('b_sanitize') == 'none'
     build_rpath: '$ORIGIN/',
   )
 
-  gen = meson.source_root() / 'generator.py'
+  gen = meson.source_root() / 'src/test/generator.py'
   test_profile = 'TEST'
   mytarget = custom_target('targetname',
     output: test_profile,
@@ -98,7 +98,7 @@ if get_option('b_coverage') != true and get_option('b_sanitize') == 'none'
     )
 
   stock_hello = executable('stock_hello',
-    'stock_hello.c',
+    'src/test/stock_hello.c',
     link_args: ['-Wl,-z,relro,-z,now'],
     pie: true,
   )
@@ -118,13 +118,13 @@ if get_option('b_coverage') != true and get_option('b_sanitize') == 'none'
   stock_profile_conf.set('LD_LINUX_PATH', ld_linux_path)
   stock_profile_conf.set('STOCK_HELLO_PATH', stock_hello.full_path())
   configure_file(
-    input: 'stock_hello.profile.in',
+    input: 'src/test/stock_hello.profile.in',
     output: 'STOCK_TEST',
     configuration: stock_profile_conf,
   )
 
   ifunc_lib = shared_library('ifunc_lib',
-    'ifunc_lib.c',
+    'src/test/ifunc_lib.c',
     c_args: ['-nostdlib', '-nostartfiles', '-shared', '-fPIC',
              '-fno-stack-protector'],
     link_args: ['-nostdlib', '-nostartfiles', '-shared', '-fPIC',
@@ -132,7 +132,7 @@ if get_option('b_coverage') != true and get_option('b_sanitize') == 'none'
   )
 
   ifunc_test = executable('ifunc_test',
-    'ifunc_main.c',
+    'src/test/ifunc_main.c',
     link_with: ifunc_lib,
     c_args: ['-nostdlib', '-nostartfiles', '-fPIC',
              '-fno-stack-protector'],
@@ -185,7 +185,7 @@ test_4 = executable('test_4',
 
 if get_option('b_coverage') != true and get_option('b_sanitize') == 'none'
   test('demo', find_program('python3'),
-    args: [meson.source_root() / 'test_demo.py',
+    args: [meson.source_root() / 'src/test/test_demo.py',
            test_2.full_path(),
            meson.build_root() / client_exe],
     depends: [mytarget],
@@ -193,7 +193,7 @@ if get_option('b_coverage') != true and get_option('b_sanitize') == 'none'
   )
 
   test('relocations-tls-init', find_program('python3'),
-    args: [meson.source_root() / 'test_demo.py',
+    args: [meson.source_root() / 'src/test/test_demo.py',
            test_3.full_path(),
            meson.build_root() / client_exe,
            'reloc'],
@@ -202,7 +202,7 @@ if get_option('b_coverage') != true and get_option('b_sanitize') == 'none'
   )
 
   test('ifunc-deferred', find_program('python3'),
-    args: [meson.source_root() / 'test_ifunc_deferred.py',
+    args: [meson.source_root() / 'src/test/test_ifunc_deferred.py',
            test_4.full_path(),
            meson.build_root() / client_exe],
     depends: [ifunc_target],

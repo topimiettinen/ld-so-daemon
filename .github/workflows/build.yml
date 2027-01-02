@@ -113,4 +113,4 @@ jobs:
       - name: Install pylint
         run: pip install --only-binary=all --require-hashes -r .github/workflows/pylint-requirements.txt
       - name: Run pylint
-        run: pylint generator.py test_demo.py
+        run: pylint src/test/generator.py src/test/test_demo.py src/test/test_ifunc_deferred.py
