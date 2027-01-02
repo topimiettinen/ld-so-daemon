@@ -40,6 +40,9 @@ def main():
             if output is None or b'Hello World from ld-so-daemon!' not in output:
                 sys.exit('Client did not produce the expected output')
 
+            if b'[v2] Versioned symbol call worked!' not in output:
+                sys.exit('Versioned symbol call did not produce expected output')
+
             text = output.decode('utf-8', 'replace')
             relocated_maps = [line for line in text.splitlines()
                               if '/memfd:ld-so-server relocations' in line]

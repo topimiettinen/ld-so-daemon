@@ -1,0 +1,16 @@
+LIBTEST_1.0 {
+	global:
+		sys_close;
+		sys_exit;
+		sys_open;
+		sys_read;
+		sys_write;
+		lib_data;
+	local:
+		*;
+};
+
+LIBTEST_2.0 {
+	global:
+		sys_write_v2;
+} LIBTEST_1.0;

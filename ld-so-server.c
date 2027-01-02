@@ -94,10 +94,26 @@ struct mmap_list {
 	struct mmap_list *next;
 };
 
+struct version_def {
+	Elf64_Half ndx;
+	const char *name;
+	struct version_def *next;
+};
+
+struct version_need {
+	const char *file;
+	const char *name;
+	Elf64_Half other;
+	struct version_need *next;
+};
+
 struct symtab_list {
 	const Elf64_Sym *symtab;
 	const char *strtab;
 	unsigned int n_symbols;
+	const Elf64_Versym *versym;
+	struct version_def *verdefs;
+	struct version_need *verneeds;
 	unsigned long their_base;
 	void *image;
 	unsigned long image_size;
@@ -449,20 +465,141 @@ static void dump_symbols(const struct client_info *client) {
 #endif
 }
 
-static unsigned long get_global_symbol_value(const struct client_info *client, const char *name) {
+/*
+  Parse .gnu.version_d section: version definitions in a DSO.
+  Each Elf64_Verdef entry has one or more Elf64_Verdaux auxiliary
+  entries. The first auxiliary entry is the version name itself;
+  subsequent entries are parent versions in the version hierarchy.
+*/
+static struct version_def *parse_verdef(void *image, const Elf64_Shdr *section,
+					const char *strtab) {
+	struct version_def *defs = NULL, *tail = NULL;
+	const Elf64_Verdef *verdef = (void *)((unsigned long)image + section->sh_offset);
+
+	while (verdef) {
+		const Elf64_Verdaux *verdaux = (void *)((unsigned long)verdef + verdef->vd_aux);
+		if (verdef->vd_cnt > 0 && verdaux) {
+			struct version_def *new = malloc(sizeof(*new));
+			new->ndx = verdef->vd_ndx;
+			new->name = &strtab[verdaux->vda_name];
+			new->next = NULL;
+			DPRINTF("verdef ndx %u name %s flags %x\n",
+				verdef->vd_ndx, new->name, verdef->vd_flags);
+			if (tail)
+				tail->next = new;
+			else
+				defs = new;
+			tail = new;
+		}
+		if (verdef->vd_next)
+			verdef = (void *)((unsigned long)verdef + verdef->vd_next);
+		else
+			verdef = NULL;
+	}
+	return defs;
+}
+
+/*
+  Parse .gnu.version_r section: version requirements from other DSOs.
+  Each Elf64_Verneed entry has one or more Elf64_Vernaux auxiliary
+  entries with the needed version name.
+*/
+static struct version_need *parse_verneed(void *image, const Elf64_Shdr *section,
+					  const char *strtab) {
+	struct version_need *needs = NULL, *tail = NULL;
+	const Elf64_Verneed *verneed = (void *)((unsigned long)image + section->sh_offset);
+
+	while (verneed) {
+		const char *file = &strtab[verneed->vn_file];
+		const Elf64_Vernaux *vernaux = (void *)((unsigned long)verneed + verneed->vn_aux);
+		for (unsigned int j = 0; j < verneed->vn_cnt && vernaux; j++) {
+			struct version_need *new = malloc(sizeof(*new));
+			new->file = file;
+			new->name = &strtab[vernaux->vna_name];
+			new->other = vernaux->vna_other;
+			new->next = NULL;
+			DPRINTF("verneed file %s name %s other %u flags %x\n",
+				file, new->name, vernaux->vna_other, vernaux->vna_flags);
+			if (tail)
+				tail->next = new;
+			else
+				needs = new;
+			tail = new;
+			if (vernaux->vna_next)
+				vernaux = (void *)((unsigned long)vernaux + vernaux->vna_next);
+			else
+				vernaux = NULL;
+		}
+		if (verneed->vn_next)
+			verneed = (void *)((unsigned long)verneed + verneed->vn_next);
+		else
+			verneed = NULL;
+	}
+	return needs;
+}
+
+// Find version name for a given version index in a symtab
+static const char *get_version_name(const struct symtab_list *symtab, Elf64_Half ndx) {
+	if (ndx == VER_NDX_LOCAL || ndx == VER_NDX_GLOBAL)
+		return NULL;
+	for (struct version_def *d = symtab->verdefs; d; d = d->next) {
+		if (d->ndx == ndx)
+			return d->name;
+	}
+	return NULL;
+}
+
+// Find required version name for a symbol index in a symtab
+static const char *get_required_version(const struct symtab_list *symtab,
+					unsigned int symbol_index) {
+	if (!symtab->versym)
+		return NULL;
+	Elf64_Versym vs = symtab->versym[symbol_index];
+	Elf64_Half ndx = vs & 0x7fff;
+	if (ndx == VER_NDX_LOCAL || ndx == VER_NDX_GLOBAL)
+		return NULL;
+	for (struct version_need *n = symtab->verneeds; n; n = n->next) {
+		if (n->other == ndx)
+			return n->name;
+	}
+	return NULL;
+}
+
+// Check if a definition matches a required version
+static bool version_matches(const struct symtab_list *def_symtab,
+			    unsigned int def_index, const char *required_version) {
+	if (!required_version)
+		return true;
+	const char *def_version = get_version_name(def_symtab,
+			def_symtab->versym ? def_symtab->versym[def_index] & 0x7fff : VER_NDX_GLOBAL);
+	if (!def_version)
+		return false;
+	return strcmp(def_version, required_version) == 0;
+}
+
+static unsigned long get_global_symbol_value_versioned(const struct client_info *client,
+						       const char *name,
+						       const char *version) {
 	for (struct symtab_list *p = client->symtabs; p; p = p->next) {
 		for (unsigned int i = 0; i < p->n_symbols; i++) {
 			const Elf64_Sym *symbol = &p->symtab[i];
-			DPRINTF("Checking symbol %u name %s (%u) value %lx shndx %x addr %lx\n", i,
-				&p->strtab[symbol->st_name],
-				symbol->st_name, symbol->st_value, symbol->st_shndx,
+			if (symbol->st_shndx == SHN_UNDEF)
+				continue;
+			if (strcmp(&p->strtab[symbol->st_name], name) != 0)
+				continue;
+			if (!version_matches(p, i, version))
+				continue;
+			DPRINTF("Found versioned symbol %s version %s value %lx\n",
+				name, version ? version : "(none)",
 				p->their_base + symbol->st_value);
-			if (symbol->st_shndx != SHN_UNDEF &&
-			    strcmp(&p->strtab[symbol->st_name], name) == 0)
-				return p->their_base + symbol->st_value;
+			return p->their_base + symbol->st_value;
 		}
 	}
 	return 0;
+}
+
+static unsigned long get_global_symbol_value(const struct client_info *client, const char *name) {
+	return get_global_symbol_value_versioned(client, name, NULL);
 }
 
 // Get value of ELF symbol
@@ -470,14 +607,17 @@ static unsigned long get_symbol_value(const struct client_info *client,
 				      unsigned int index,
 				      unsigned long their_base) {
 	unsigned long ret = 0;
-	const Elf64_Sym *symbol = &client->symtabs->symtab[index];
+	const struct symtab_list *symtab = client->symtabs;
+	const Elf64_Sym *symbol = &symtab->symtab[index];
+	const char *name = &symtab->strtab[symbol->st_name];
 	DPRINTF("Symbol %u name %s (%u) value %lx shndx %x\n", index,
-		&client->symtabs->strtab[symbol->st_name],
-		symbol->st_name, symbol->st_value, symbol->st_shndx);
-	if (symbol->st_shndx == SHN_UNDEF)
-		ret = get_global_symbol_value(client, &client->symtabs->strtab[symbol->st_name]);
-	else
+		name, symbol->st_name, symbol->st_value, symbol->st_shndx);
+	if (symbol->st_shndx == SHN_UNDEF) {
+		const char *version = get_required_version(symtab, index);
+		ret = get_global_symbol_value_versioned(client, name, version);
+	} else {
 		ret = their_base + symbol->st_value;
+	}
 	DPRINTF("Returning %lx\n", ret);
 	return ret;
 }
@@ -818,7 +958,10 @@ static unsigned long process_relocations(struct client_info *client, int file_id
 	// Check ELF sections
 	Elf64_Sym *dynamic_symtab = NULL;
 	char *dynamic_strtab = NULL;
-	unsigned int n_symbols;
+	unsigned int n_symbols = 0;
+	Elf64_Versym *versym = NULL;
+	Elf64_Shdr *verdef_section = NULL;
+	Elf64_Shdr *verneed_section = NULL;
 	for (unsigned int i = 0; i < elf_header->e_shnum; i++) {
 		Elf64_Shdr *elf_section = (void *)((unsigned long)image +
 						   elf_header->e_shoff + elf_header->e_shentsize * i);
@@ -834,6 +977,12 @@ static unsigned long process_relocations(struct client_info *client, int file_id
 							      (unsigned long)strtab_link);
 			dynamic_strtab = (void *)((unsigned long)image +
 						  strtab_section->sh_offset);
+		} else if (elf_section->sh_type == SHT_GNU_versym) {
+			versym = (void *)((unsigned long)image + elf_section->sh_offset);
+		} else if (elf_section->sh_type == SHT_GNU_verdef) {
+			verdef_section = elf_section;
+		} else if (elf_section->sh_type == SHT_GNU_verneed) {
+			verneed_section = elf_section;
 		}
 	}
 
@@ -842,10 +991,19 @@ static unsigned long process_relocations(struct client_info *client, int file_id
 		new->strtab = dynamic_strtab;
 		new->symtab = dynamic_symtab;
 		new->n_symbols = n_symbols;
+		new->versym = versym;
+		new->verdefs = NULL;
+		new->verneeds = NULL;
 		new->their_base = their_base;
 		new->image = image;
 		new->image_size = stat_length;
 		new->next = client->symtabs;
+
+		if (verdef_section)
+			new->verdefs = parse_verdef(image, verdef_section, dynamic_strtab);
+		if (verneed_section)
+			new->verneeds = parse_verneed(image, verneed_section, dynamic_strtab);
+
 		client->symtabs = new;
 		dump_symbols(client);
 	}

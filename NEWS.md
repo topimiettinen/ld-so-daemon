@@ -14,6 +14,10 @@ simple freestanding client and a more complex server.
 - server randomizes the address space of the client, installs guard
   pages around DSOs and seccomp filters which allow system calls
   only from known executable segments
+- versioned symbols are supported: DSOs with version scripts
+  (`.gnu.version_d`) and references with version requirements
+  (`.gnu.version_r`) are resolved by matching both symbol name and
+  version
 - systemd service name and SELinux contexts are used to select the
   profile
 - CI builds with gcc and clang, runs the end-to-end demo test,

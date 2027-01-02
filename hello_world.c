@@ -19,6 +19,8 @@ const char *ptr = msg;
 void _start(void) {
 	msg_size = sizeof(msg);
 	sys_write(STDOUT_FILENO, ptr, msg_size);
+	sys_write_v2(STDOUT_FILENO, "Versioned symbol call worked!\n",
+		     sizeof("Versioned symbol call worked!\n") - 1);
 
 	int fd = sys_open("/proc/self/maps", O_RDONLY | O_NOCTTY | O_CLOEXEC, 0);
 	if (fd < 0) {
